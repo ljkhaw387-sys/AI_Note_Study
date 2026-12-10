@@ -21,6 +21,7 @@ import json
 import mimetypes
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,6 +42,7 @@ OUTPUT_DIR = PROJECT_ROOT / "output"
 IMAGES_ROOT = (OUTPUT_DIR / "images").resolve()
 STATIC_DIR = PROJECT_ROOT / "static"
 INDEX_HTML = PROJECT_ROOT / "index.html"
+INPUT_DIR = PROJECT_ROOT / "input"
 
 app = Flask(__name__)  # static 文件由显式路由提供，禁用 Flask 默认 static 路由
 
@@ -60,6 +62,13 @@ mimetypes.add_type("image/webp", ".webp")
 # 必须动态读取 Origin header 并原样回显（仅限 localhost）
 _LOCALHOST_ORIGIN_RE = re.compile(r"^http://localhost(:\d+)?$")
 
+# provider → API key 环境变量映射（与 llm_engine.PROVIDER_ENV_KEYS 一致）
+_PROVIDER_ENV_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
+
 
 @app.after_request
 def add_cors_headers(response):
@@ -67,11 +76,12 @@ def add_cors_headers(response):
 
     - Origin 不匹配（含缺失）→ 不添加 CORS 头（同源请求无需 CORS）
     - 禁止 Access-Control-Allow-Origin: *
+    - 生成接口需要 POST，方法列表统一 GET, POST, OPTIONS
     """
     origin = request.headers.get("Origin", "")
     if _LOCALHOST_ORIGIN_RE.match(origin):
         response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return response
 
@@ -201,6 +211,290 @@ def serve_status():
 
 
 # ============================================================
+# Web 生成流水线（上传 → 配置 → 触发 main.py → 轮询进度）
+# ============================================================
+
+# 上传允许的扩展名（与 main.py 一致：仅 .pdf / .pptx）
+ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".pptx"}
+# 上传文件大小上限（32 MB，超出返回 413）
+MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+
+# 全局生成任务状态（单任务：同一时刻只允许一个 pipeline 运行）
+_pipeline_state = {
+    "running": False,     # pipeline 进程是否在运行
+    "started_at": "",     # 启动时间（ISO 字符串）
+    "finished_at": "",    # 结束时间
+    "exit_code": None,    # 进程退出码（运行中为 None）
+    "provider": "",       # 本次使用的 provider
+    "model": "",          # 本次使用的 model
+    "log_tail": [],       # 最近若干行 stdout/stderr（环形缓冲）
+}
+_pipeline_log_lines: list[str] = []   # 全量输出行（每次启动前清空）
+_LOG_TAIL_SIZE = 50                   # log_tail 保留的最大行数
+
+
+def _append_pipeline_log(line: str) -> None:
+    """追加一行 pipeline 输出到全局缓冲，并滚动维护 log_tail 环形窗口。"""
+    _pipeline_log_lines.append(line)
+    tail = _pipeline_log_lines[-_LOG_TAIL_SIZE:]
+    _pipeline_state["log_tail"] = tail
+
+
+def _run_pipeline_async(env_overrides: dict[str, str]) -> None:
+    """在后台线程启动 `python main.py` 子进程并等待其退出。
+
+    - 子进程工作目录 = PROJECT_ROOT（main.py 内部全部使用基于
+      __file__ 的绝对路径，与工作目录无关，此处仅为稳妥）
+    - env_overrides 注入到子进程环境（LLM_PROVIDER / API key 等）
+    - 结束后更新 _pipeline_state（exit_code / finished_at），
+      供 /api/generate/status 轮询
+    - 线程内所有异常均被捕获：任何失败都不允许 crash server
+    """
+    import threading
+
+    proc_env = os.environ.copy()
+    # Windows 下子进程 stdout 管道默认使用区域编码（cp1252），
+    # main.py 的中文 print 会抛 UnicodeEncodeError 直接 crash；
+    # 强制 UTF-8 输出（服务端读取流已按 utf-8 decode）
+    proc_env["PYTHONIOENCODING"] = "utf-8"
+    proc_env.update(env_overrides)
+
+    def _worker() -> None:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, str(PROJECT_ROOT / "main.py")],
+                cwd=str(PROJECT_ROOT),
+                env=proc_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            for line in proc.stdout:
+                _append_pipeline_log(line.rstrip("\n"))
+            exit_code = proc.wait()
+            _pipeline_state["exit_code"] = exit_code
+            _append_pipeline_log(f"[pipeline] 进程退出，exit_code={exit_code}")
+        except Exception as exc:  # noqa: BLE001 — 后台线程兜底，禁止 crash server
+            _pipeline_state["exit_code"] = -1
+            _append_pipeline_log(f"[server] 启动/运行 pipeline 失败: {exc}")
+        finally:
+            _pipeline_state["running"] = False
+            _pipeline_state["finished_at"] = _utc_now_iso()
+
+    _pipeline_state["running"] = True
+    _pipeline_state["started_at"] = _utc_now_iso()
+    _pipeline_state["exit_code"] = None
+    _pipeline_state["log_tail"] = []
+    _pipeline_log_lines.clear()
+    import threading
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _utc_now_iso() -> str:
+    """当前 UTC 时间的 ISO 字符串（status 展示用）。"""
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# 已保存的 LLM 配置（保存后 provider/model 供前端回显；
+# API key 绝不回传前端）
+_saved_config: dict[str, str] = {}
+
+
+@app.route("/api/config", methods=["GET"])
+def get_config():
+    """GET /api/config → 已保存的 LLM 配置（不含 API key 值）。
+
+    返回 {provider, model, has_key}：
+    - provider/model：上次保存值（未保存时空字符串）
+    - has_key：对应 provider 的 API key 是否已保存（仅布尔，禁止回传 key）
+    """
+    provider = _saved_config.get("provider", "")
+    has_key = bool(_saved_config.get("api_key"))
+    # 进程环境变量中已存在 key 时也视为已配置（命令行 .env 场景）
+    if not has_key and provider:
+        env_key = _PROVIDER_ENV_KEYS.get(provider)
+        has_key = bool(env_key and os.getenv(env_key))
+    return jsonify(
+        {
+            "provider": provider,
+            "model": _saved_config.get("model", ""),
+            "has_key": has_key,
+        }
+    )
+
+
+@app.route("/api/config", methods=["POST"])
+def save_config():
+    """POST /api/config → 保存 LLM 配置（provider/model/api_key）。
+
+    Body（JSON）：{provider, model?, api_key?}
+    - provider 必须是 openai/anthropic/gemini 之一，否则 400
+    - model 可选（空 → 使用 provider 默认模型）
+    - api_key 可选（空 → 不修改已保存的 key）
+    - key 只保存在 server 进程内存中（_saved_config），不写盘、不回传
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "invalid JSON body"}), 400
+    provider = str(payload.get("provider", "")).strip().lower()
+    if provider not in _PROVIDER_ENV_KEYS:
+        return jsonify(
+            {"error": "provider must be one of: openai, anthropic, gemini"}
+        ), 400
+    model = str(payload.get("model", "")).strip()
+    api_key = str(payload.get("api_key", "")).strip()
+
+    _saved_config["provider"] = provider
+    _saved_config["model"] = model
+    if api_key:
+        _saved_config["api_key"] = api_key
+
+    has_key = bool(_saved_config.get("api_key")) or bool(
+        os.getenv(_PROVIDER_ENV_KEYS[provider])
+    )
+    return jsonify({"provider": provider, "model": model, "has_key": has_key})
+
+
+@app.route("/api/upload", methods=["POST"])
+def upload_file():
+    """POST /api/upload → 上传 PDF/PPTX 到 input/。
+
+    multipart/form-data，字段名 file。
+    校验：
+    - 扩展名 .pdf/.pptx（不信任 Content-Type），否则 400
+    - 大小 ≤ 32 MB，否则 413
+    - 文件名清洗：仅保留安全字符，禁止路径分隔符注入（路径穿越防御）
+    写入方式：input/<safe_name>（覆盖同名文件）。
+    """
+    if "file" not in request.files:
+        return jsonify({"error": "no file field in form data"}), 400
+    upload = request.files["file"]
+    if not upload.filename:
+        return jsonify({"error": "empty filename"}), 400
+
+    # 文件名清洗：剥离路径部分，白名单字符之外替换为 _
+    raw_name = upload.filename
+    base_name = raw_name.replace("\\", "/").rsplit("/", 1)[-1]
+    safe_name = re.sub(r"[^A-Za-z0-9._\-一-鿿]", "_", base_name)
+    if not safe_name or safe_name.startswith("."):
+        return jsonify({"error": "invalid filename"}), 400
+
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
+        return jsonify({"error": "only .pdf / .pptx files are allowed"}), 400
+
+    # 读入内存做大小校验（上限 32 MB，可安全整体读入）
+    data = upload.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        return jsonify({"error": "file too large (max 32 MB)"}), 413
+    if not data:
+        return jsonify({"error": "empty file"}), 400
+
+    try:
+        INPUT_DIR.mkdir(parents=True, exist_ok=True)
+        (INPUT_DIR / safe_name).write_bytes(data)
+    except OSError as e:
+        return jsonify({"error": f"failed to save file: {e}"}), 500
+
+    return jsonify({"saved": True, "filename": safe_name, "size": len(data)})
+
+
+@app.route("/api/generate", methods=["POST"])
+def start_generation():
+    """POST /api/generate → 启动 pipeline（python main.py）。
+
+    Body 可选 JSON：{provider?, model?, api_key?}
+    - 提供时先走与 /api/config 相同的校验与保存逻辑
+    - key/pipeline 二选一缺失 → 400（provider 已保存或 .env 已提供可免传）
+    - 已有 pipeline 在跑 → 409
+    - 正常启动 → 202 {started: true, provider, model}
+
+    子进程环境注入：provider/model 对应变量 + API key 环境变量。
+    """
+    payload = request.get_json(silent=True)
+    if isinstance(payload, dict):
+        provider = str(payload.get("provider", "")).strip().lower()
+        if provider and provider not in _PROVIDER_ENV_KEYS:
+            return jsonify({"error": "invalid provider"}), 400
+        model = str(payload.get("model", "")).strip()
+        api_key = str(payload.get("api_key", "")).strip()
+        if provider:
+            _saved_config["provider"] = provider
+        if model:
+            _saved_config["model"] = model
+        if api_key:
+            _saved_config["api_key"] = api_key
+
+    # 聚合最终配置：请求体 > 已保存 > 进程环境（.env）
+    provider = (
+        _saved_config.get("provider")
+        or os.getenv("LLM_PROVIDER", "")
+    ).strip().lower()
+    model = _saved_config.get("model") or os.getenv("LLM_MODEL_NAME", "") or ""
+    api_key = (
+        _saved_config.get("api_key")
+        or os.getenv(_PROVIDER_ENV_KEYS.get(provider, ""), "")
+        if provider
+        else ""
+    )
+    if not api_key:
+        api_key = os.getenv(_PROVIDER_ENV_KEYS.get(provider, ""), "") if provider else ""
+
+    if not provider or provider not in _PROVIDER_ENV_KEYS:
+        return jsonify(
+            {"error": "LLM provider 未配置（请在表单中选择 openai/anthropic/gemini）"}
+        ), 400
+    if not api_key:
+        return jsonify({"error": "API key 未配置（请在表单中填写）"}), 400
+    if _pipeline_state["running"]:
+        return jsonify({"error": "pipeline 正在运行中，请等待完成"}), 409
+
+    # 注入子进程环境（LLM_PROVIDER / LLM_MODEL_NAME / 对应 key 环境变量）
+    env_overrides = {"LLM_PROVIDER": provider}
+    if model:
+        env_overrides["LLM_MODEL_NAME"] = model
+    env_overrides[_PROVIDER_ENV_KEYS[provider]] = api_key
+
+    _pipeline_state["provider"] = provider
+    _pipeline_state["model"] = model
+    _run_pipeline_async(env_overrides)
+    return jsonify({"started": True, "provider": provider, "model": model}), 202
+
+
+@app.route("/api/generate/status")
+def generate_status():
+    """GET /api/generate/status → 当前 pipeline 任务状态（前端轮询）。"""
+    # pipeline 结束且成功（exit 0）→ 附加 data_ready 状态供前端自动刷新
+    data_path = OUTPUT_DIR / "data.json"
+    return jsonify(
+        {
+            "running": _pipeline_state["running"],
+            "started_at": _pipeline_state["started_at"],
+            "finished_at": _pipeline_state["finished_at"],
+            "exit_code": _pipeline_state["exit_code"],
+            "provider": _pipeline_state["provider"],
+            "model": _pipeline_state["model"],
+            "log_tail": _pipeline_state["log_tail"],
+            "data_ready": data_path.exists(),
+        }
+    )
+
+
+# OPTIONS 预检（带 body 的 POST 需要显式响应预检请求）
+@app.route("/api/config", methods=["OPTIONS"])
+@app.route("/api/upload", methods=["OPTIONS"])
+@app.route("/api/generate", methods=["OPTIONS"])
+def _preflight():
+    return ("", 204)
+
+
+# ============================================================
 # 入口
 # ============================================================
 
@@ -214,10 +508,9 @@ def _resolve_host_port() -> tuple[str, int]:
     # 防御：显式禁止 0.0.0.0 默认监听（环境变量显式设置时尊重用户选择，
     # 但打印 WARNING 提醒暴露风险）
     if host == "0.0.0.0":
-        print(
+        _safe_print(
             "[WARNING] SERVER_HOST=0.0.0.0：服务将监听所有网络接口，"
-            "仅建议在受信任的本地网络中使用",
-            file=sys.stderr,
+            "仅建议在受信任的本地网络中使用"
         )
 
     port_raw = os.getenv("SERVER_PORT", "8080").strip()
@@ -226,17 +519,45 @@ def _resolve_host_port() -> tuple[str, int]:
         if not (1 <= port <= 65535):
             raise ValueError
     except ValueError:
-        print(
-            f"[WARNING] SERVER_PORT 非法（{port_raw!r}），回退默认 8080",
-            file=sys.stderr,
-        )
+        _safe_print(f"[WARNING] SERVER_PORT 非法（{port_raw!r}），回退默认 8080")
         port = 8080
     return host, port
 
 
+def _safe_print(message: str) -> None:
+    """控制台安全打印：Windows cp1252 等非 UTF-8 控制台编码下
+    打印中文会抛 UnicodeEncodeError，此时回退为 ASCII 替换输出，
+    禁止让一条启动提示 crash 整个 server。
+
+    输出统一走 stderr → stdout 的安全通道：WARNING 类提示原本就发 stderr，
+    banner 发 stdout；Windows 控制台两者编码一致，无需区分。
+    """
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        stream = sys.stdout
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        try:
+            print(message.encode(encoding, "replace").decode(encoding), flush=True)
+        except UnicodeEncodeError:
+            # 控制台连替换后的 ASCII 都无法输出（极端情况）→ 静默放弃
+            pass
+
+
 if __name__ == "__main__":
+    # Windows cp1252 控制台下，Flask/Werkzeug 自身的启动日志（含中文或
+    # 非 ASCII 字符）同样会触发 UnicodeEncodeError crash。在入口处将
+    # stdout/stderr 一次性 reconfigure 为 UTF-8 + errors="replace"，
+    # 保证任何打印都不会终止 server（§十六 健壮性要求）。
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            try:
+                _reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     host, port = _resolve_host_port()
-    print(f"Study Notes Web App: http://{host}:{port}")
-    print("按 Ctrl+C 停止服务")
+    _safe_print(f"Study Notes Web App: http://{host}:{port}")
+    _safe_print("按 Ctrl+C 停止服务")
     # debug=False：生产 minded（禁止 Werkzeug 调试器，避免任意代码执行风险）
     app.run(host=host, port=port, debug=False)

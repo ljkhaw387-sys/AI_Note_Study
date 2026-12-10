@@ -1,0 +1,832 @@
+/* ============================================================
+ * AI Study Notes Pipeline — 自定义样式补充 (static/styles.css)
+ * ============================================================
+ * 职责（规范 §八）：补充 Tailwind CDN 无法覆盖的样式：
+ *   - .dark class 下的背景/文字/边框 CSS 变量覆盖
+ *   - KaTeX 字体修正
+ *   - 滚动条美化
+ *   - sticky sidebar
+ *   - accordion 展开/折叠过渡动画
+ *
+ * 变量体系：:root（亮色）定义 --notes-* 变量，
+ * .dark 覆盖同名变量 → 所有组件引用变量而非硬编码颜色。
+ * ============================================================ */
+
+/* ============================================================
+ * 1. CSS 变量：亮色默认值 + .dark 覆盖
+ * ============================================================ */
+:root {
+  /* 背景色：页面底色 / 卡片底色 / 顶栏底色 */
+  --notes-bg: #f8fafc;
+  --notes-card-bg: #ffffff;
+  --notes-topbar-bg: #ffffff;
+  --notes-sidebar-bg: #f1f5f9;
+
+  /* 文字色：主文字 / 次要文字 / 标题 / 强调 */
+  --notes-text: #1e293b;
+  --notes-text-secondary: #64748b;
+  --notes-heading: #0f172a;
+  --notes-accent: #2563eb;
+
+  /* 边框色 */
+  --notes-border: #e2e8f0;
+  --notes-border-strong: #cbd5e1;
+
+  /* 交互元素：按钮底色/文字 */
+  --notes-button-bg: #2563eb;
+  --notes-button-text: #ffffff;
+  --notes-button-bg-hover: #1d4ed8;
+
+  /* 输入框 */
+  --notes-input-bg: #ffffff;
+  --notes-input-border: #cbd5e1;
+
+  /* 代码块 / 公式回退：恒定深色底。prism-tomorrow 为深色主题，
+   * 其 token 颜色（近白 / 亮绿 / 亮黄）在浅色底上不可读，
+   * 故代码展示面在亮色模式下也使用深色底 */
+  --notes-code-bg: #2d2d2d;
+  --notes-code-text: #cccccc;
+
+  /* 内联代码 / 非高亮等宽文本（公式回退、错误详情）：跟随明暗主题 */
+  --notes-mono-bg: #f1f5f9;
+  --notes-mono-text: #334155;
+}
+
+/* .dark 覆盖：app.js 在 <html>（documentElement）上切换 'dark'
+ * class（挂在 html 上才能覆盖 :root 变量并同步 body 背景与
+ * 全局滚动条配色；根 div 上冗余的 'dark' class 仅为兜底） */
+.dark {
+  --notes-bg: #0f172a;
+  --notes-card-bg: #1e293b;
+  --notes-topbar-bg: #1e293b;
+  --notes-sidebar-bg: #111c33;
+
+  --notes-text: #cbd5e1;
+  --notes-text-secondary: #94a3b8;
+  --notes-heading: #f1f5f9;
+  --notes-accent: #60a5fa;
+
+  --notes-border: #334155;
+  --notes-border-strong: #475569;
+
+  --notes-button-bg: #3b82f6;
+  --notes-button-text: #ffffff;
+  --notes-button-bg-hover: #2563eb;
+
+  --notes-input-bg: #0f172a;
+  --notes-input-border: #475569;
+
+  --notes-code-bg: #1b2432;
+  --notes-code-text: #e2e8f0;
+
+  --notes-mono-bg: #0b1324;
+  --notes-mono-text: #cbd5e1;
+}
+
+/* ============================================================
+ * 2. 全局基础：根容器 / 页面背景
+ * ============================================================ */
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: var(--notes-bg);
+  color: var(--notes-text);
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    Roboto,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+  transition:
+    background-color 0.2s ease,
+    color 0.2s ease;
+}
+
+.notes-root {
+  min-height: 100vh;
+  background: var(--notes-bg);
+  color: var(--notes-text);
+  transition:
+    background-color 0.2s ease,
+    color 0.2s ease;
+}
+
+/* ============================================================
+ * 3. 顶栏（标题 + dark mode 切换）
+ * ============================================================ */
+.notes-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap; /* 移动端换行 */
+  gap: 8px;
+  padding: 12px 16px;
+  background: var(--notes-topbar-bg);
+  border-bottom: 1px solid var(--notes-border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.notes-topbar-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.notes-doc-title {
+  font-size: 1.125rem;
+  font-weight: 700;
+  color: var(--notes-heading);
+  /* 超长标题省略号截断（移动端友好） */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 60vw;
+}
+
+.notes-doc-meta {
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  white-space: nowrap;
+}
+
+.notes-dark-toggle {
+  flex-shrink: 0; /* 不被长标题挤压 */
+  min-height: 44px; /* 移动端 tap target >= 44px */
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid var(--notes-border-strong);
+  background: var(--notes-card-bg);
+  color: var(--notes-text);
+  font-size: 0.875rem;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.notes-dark-toggle:hover {
+  border-color: var(--notes-accent);
+}
+
+.notes-dark-toggle:focus-visible {
+  outline: 2px solid var(--notes-accent);
+  outline-offset: 2px;
+}
+
+/* ============================================================
+ * 4. 搜索栏
+ * ============================================================ */
+.notes-searchbar-wrap {
+  padding: 12px 16px 0;
+}
+
+.notes-searchbar {
+  max-width: 720px;
+}
+
+.notes-search-form {
+  display: flex;
+  gap: 8px;
+}
+
+.notes-search-input {
+  flex: 1;
+  min-height: 44px; /* tap target */
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--notes-input-border);
+  background: var(--notes-input-bg);
+  color: var(--notes-text);
+  font-size: 0.9375rem;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.notes-search-input:focus {
+  outline: none;
+  border-color: var(--notes-accent);
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.25);
+}
+
+/* 禁用态：搜索不可用时视觉弱化 */
+.notes-search-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.notes-search-button {
+  min-height: 44px;
+  min-width: 72px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 10px;
+  background: var(--notes-button-bg);
+  color: var(--notes-button-text);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.notes-search-button:hover:not(:disabled) {
+  background: var(--notes-button-bg-hover);
+}
+
+.notes-search-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.notes-search-message {
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  color: var(--notes-text-secondary);
+}
+
+/* ============================================================
+ * 5. 主体布局：sticky 侧栏 + 内容区
+ * ============================================================ */
+.notes-layout {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  padding: 16px;
+  max-width: 1280px;
+  margin: 0 auto;
+}
+
+/* ── 侧栏：sticky 定位（桌面端）；移动端隐藏为顶部收起 ── */
+.notes-sidebar {
+  position: sticky;
+  top: 76px; /* 顶栏高度 + 间距 */
+  flex-shrink: 0;
+  width: 240px;
+  max-height: calc(100vh - 92px);
+  overflow-y: auto; /* 长目录内部滚动 */
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--notes-sidebar-bg);
+  border: 1px solid var(--notes-border);
+}
+
+.notes-sidebar-title {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  color: var(--notes-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 8px;
+}
+
+.notes-sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.notes-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--notes-text);
+  text-decoration: none;
+  font-size: 0.875rem;
+  transition: background-color 0.12s ease;
+}
+
+.notes-nav-item:hover {
+  background: var(--notes-card-bg);
+  color: var(--notes-accent);
+}
+
+/* 键盘导航可达性：焦点可见 */
+.notes-nav-item:focus-visible {
+  outline: 2px solid var(--notes-accent);
+  outline-offset: -2px;
+}
+
+.notes-nav-index {
+  flex-shrink: 0;
+  min-width: 24px;
+  text-align: right;
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-nav-label {
+  /* 超长标题两行省略 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+/* ── 内容区 ── */
+.notes-content {
+  flex: 1;
+  min-width: 0; /* flex 子项内容不撑破布局 */
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* 内容区空状态占位（sections 为空数组时） */
+.notes-empty-state {
+  padding: 32px 16px;
+  border: 1px dashed var(--notes-border-strong);
+  border-radius: 12px;
+  background: var(--notes-card-bg);
+  color: var(--notes-text-secondary);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+/* ============================================================
+ * 6. SectionCard：accordion 卡片
+ * ============================================================ */
+.notes-card {
+  border: 1px solid var(--notes-border);
+  border-radius: 12px;
+  background: var(--notes-card-bg);
+  overflow: hidden; /* 圆角裁剪卡片体 */
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.notes-card-expanded {
+  border-color: var(--notes-border-strong);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.notes-card-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 52px; /* tap target >= 44px */
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  color: var(--notes-heading);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.notes-card-header:hover {
+  background: var(--notes-sidebar-bg);
+}
+
+.notes-card-header:focus-visible {
+  outline: 2px solid var(--notes-accent);
+  outline-offset: -2px;
+}
+
+.notes-card-index {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-card-heading {
+  flex: 1;
+  min-width: 0;
+  /* 单行省略：完整标题在侧栏与展开内容中可见 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notes-card-pages {
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-chevron {
+  flex-shrink: 0;
+  color: var(--notes-text-secondary);
+  transition: transform 0.2s ease;
+}
+
+.notes-chevron-open {
+  transform: rotate(180deg);
+}
+
+/* ── accordion 卡片体：max-height 过渡展开/折叠 ──
+ * 局限说明：max-height 动画方案在内容极高时有轻微延迟，
+ * MVP 阶段可接受（替代方案需 JS 测量高度，违反"可靠 MVP"原则） */
+.notes-card-body {
+  max-height: 0;
+  overflow: hidden;
+  transition: max-height 0.25s ease-out;
+  border-top: 0 solid transparent;
+}
+
+.notes-card-body-open {
+  /* 足够容纳单个 section 内容（≤8 bullets + ≤5 公式 + ≤3 示例
+   * + 多张图片）的上限值；实际高度由内容决定 */
+  max-height: 20000px;
+  overflow: visible; /* 展开后允许 KaTeX/代码块横向滚动可见 */
+  padding: 4px 16px 16px;
+  border-top: 1px solid var(--notes-border);
+  transition:
+    max-height 0.3s ease-out,
+    padding 0.3s ease-out,
+    border-top 0.3s ease-out;
+}
+
+/* ── 卡片内区块标题 ── */
+.notes-block-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--notes-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  margin-bottom: 6px;
+}
+
+/* ── 要点列表 ── */
+.notes-bullet-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notes-bullet-list li {
+  position: relative;
+  padding-left: 18px;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--notes-text);
+}
+
+/* 自定义圆点标记 */
+.notes-bullet-list li::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 0.6em;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--notes-accent);
+}
+
+/* ── 示例块 ── */
+.notes-example-item {
+  padding: 8px 12px;
+  border-left: 3px solid var(--notes-accent);
+  border-radius: 0 8px 8px 0;
+  background: var(--notes-sidebar-bg);
+  font-size: 0.875rem;
+  line-height: 1.6;
+  color: var(--notes-text);
+  margin-bottom: 6px;
+}
+
+/* ============================================================
+ * 7. KaTeX 公式样式修正
+ * ============================================================ */
+
+/* 公式块容器：水平滚动防溢出（超宽公式不破坏布局） */
+.notes-formula {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 8px 0;
+}
+
+/* KaTeX display 模式修正：
+ * katex.min.css 默认 .katex-display 有较大 margin，
+ * 此处收敛间距并保证深色模式下字体颜色继承 */
+.katex-display {
+  margin: 0.5em 0;
+}
+
+.katex {
+  color: inherit; /* 继承卡片文字色（KaTeX 默认继承不够可靠） */
+  font-size: 1.05em; /* 略放大提升可读性 */
+}
+
+/* KaTeX 字体修正：CDN 环境下 KaTeX 通过 @font-face 加载 woff2，
+ * 字体名被 KaTeX 自带 CSS 管理；此处仅修正渲染环境的
+ * font-feature 与平滑边缘，并禁止斜体字体被系统替换 */
+.katex .mathnormal,
+.katex .mathdefault {
+  font-feature-settings: 'kern' 1, 'liga' 1;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* KaTeX 渲染失败时的原始 LaTeX 回退显示（等宽字体，跟随明暗主题） */
+.notes-formula-fallback {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--notes-mono-bg);
+  color: var(--notes-mono-text);
+  font-family:
+    ui-monospace,
+    'Cascadia Code',
+    'Consolas',
+    'JetBrains Mono',
+    monospace;
+  font-size: 0.8125rem;
+  overflow-x: auto;
+  white-space: pre-wrap; /* 长公式换行 */
+  word-break: break-all;
+}
+
+/* ============================================================
+ * 8. 代码块（Prism.js）
+ * ============================================================ */
+.notes-code-lang-tag {
+  display: inline-block;
+  margin-bottom: 4px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--notes-text-secondary);
+  background: var(--notes-sidebar-bg);
+  border: 1px solid var(--notes-border);
+}
+
+.notes-code-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--notes-code-bg);
+  overflow-x: auto; /* 长代码横向滚动 */
+  font-family:
+    ui-monospace,
+    'Cascadia Code',
+    'Consolas',
+    'JetBrains Mono',
+    monospace;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  tab-size: 4;
+}
+
+/* Prism token 颜色基础保障：prism-tomorrow 为深色主题（token 色为
+ * 近白/亮绿/亮黄），代码底色由 --notes-code-bg 提供恒定深色值
+ * （明暗两套变量均为深色），保证 token 颜色始终可读。
+ * 此规则同时覆盖 prism-tomorrow 的 code[class*="language-"] 默认
+ * 颜色/字体（styles.css 在 Prism 主题 CSS 之后加载，同优先级后者生效） */
+.notes-code-pre code {
+  color: var(--notes-code-text);
+  background: transparent;
+  font-family: inherit;
+}
+
+/* ============================================================
+ * 9. 图片块
+ * ============================================================ */
+.notes-image-figure {
+  margin: 0 0 8px;
+}
+
+.notes-image {
+  display: block;
+  max-width: 100%; /* 响应式缩放 */
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--notes-border);
+}
+
+.notes-image-figure figcaption {
+  margin-top: 4px;
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  line-height: 1.5;
+}
+
+.notes-image-error {
+  padding: 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--notes-border-strong);
+  background: var(--notes-sidebar-bg);
+  color: var(--notes-text-secondary);
+  font-size: 0.8125rem;
+  word-break: break-all; /* 长 path 换行 */
+}
+
+/* ============================================================
+ * 10. 全屏状态视图（加载中 / 数据未生成 / 错误横幅）
+ * ============================================================ */
+.notes-fullscreen-status,
+.notes-fullscreen-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 80vh;
+  padding: 24px;
+  text-align: center;
+}
+
+.notes-error-icon {
+  font-size: 2.5rem;
+  line-height: 1;
+}
+
+.notes-error-title {
+  font-size: 1.125rem;
+  font-weight: 700;
+  color: var(--notes-heading);
+}
+
+.notes-error-hint {
+  font-size: 0.875rem;
+  color: var(--notes-text-secondary);
+  line-height: 1.6;
+}
+
+.notes-error-hint code {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--notes-mono-bg);
+  color: var(--notes-mono-text);
+  font-family:
+    ui-monospace,
+    'Cascadia Code',
+    'Consolas',
+    monospace;
+  font-size: 0.8125rem;
+}
+
+.notes-error-detail-toggle {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid var(--notes-border-strong);
+  background: var(--notes-card-bg);
+  color: var(--notes-text);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.notes-error-detail {
+  max-width: 640px;
+  width: 100%;
+  max-height: 200px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--notes-mono-bg);
+  color: var(--notes-mono-text);
+  font-family:
+    ui-monospace,
+    'Cascadia Code',
+    'Consolas',
+    monospace;
+  font-size: 0.75rem;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.notes-retry-button {
+  min-height: 44px;
+  padding: 0 24px;
+  border: none;
+  border-radius: 10px;
+  background: var(--notes-button-bg);
+  color: var(--notes-button-text);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.notes-retry-button:hover {
+  background: var(--notes-button-bg-hover);
+}
+
+.notes-retry-button:focus-visible {
+  outline: 2px solid var(--notes-accent);
+  outline-offset: 2px;
+}
+
+/* ── 加载中 spinner ── */
+.notes-spinner {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 3px solid var(--notes-border);
+  border-top-color: var(--notes-accent);
+  animation: notes-spin 0.8s linear infinite;
+}
+
+@keyframes notes-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ============================================================
+ * 11. 滚动条美化（Webkit 内核 + Firefox）
+ * ============================================================ */
+/* Webkit（Chrome / Edge / Safari） */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 8px;
+  background: var(--notes-border-strong);
+  border: 2px solid transparent;
+  background-clip: content-box; /* 边框留白，视觉更细 */
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--notes-text-secondary);
+  background-clip: content-box;
+}
+
+/* Firefox */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--notes-border-strong) transparent;
+}
+
+/* ============================================================
+ * 12. 移动端响应式（< 768px）
+ * ============================================================ */
+@media (max-width: 767px) {
+  /* 移动端：侧栏改为横向滚动条带（放弃 sticky，节省纵向空间） */
+  .notes-layout {
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px;
+  }
+
+  .notes-sidebar {
+    position: static; /* 移动端取消 sticky */
+    width: 100%;
+    max-height: 30vh;
+    overflow-y: auto;
+  }
+
+  .notes-sidebar-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .notes-nav-item {
+    min-height: 44px; /* tap target */
+    padding: 6px 10px;
+    border: 1px solid var(--notes-border);
+    border-radius: 999px;
+    font-size: 0.8125rem;
+    max-width: 100%;
+  }
+
+  .notes-nav-label {
+    -webkit-line-clamp: 1; /* 横向条带中单行省略 */
+  }
+
+  .notes-doc-title {
+    max-width: 100%; /* 移动端标题独占一行 */
+    white-space: normal;
+    -webkit-line-clamp: 2;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+  }
+
+  /* 全屏错误/状态视图留出底部空间 */
+  .notes-fullscreen-status,
+  .notes-fullscreen-error {
+    min-height: 60vh;
+  }
+}

@@ -1,0 +1,11 @@
+.DS_Store
+Thumbs.db
+*.log
+# study-notes-pipeline 运行产物与本地环境
+study-notes-pipeline/output/
+study-notes-pipeline/input/
+study-notes-pipeline/.env
+study-notes-pipeline/__pycache__/
+study-notes-pipeline/.pytest_cache/
+study-notes-pipeline/_debug_*.py
+study-notes-pipeline/_smoke_*.py

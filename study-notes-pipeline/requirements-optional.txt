@@ -1,0 +1,10 @@
+# ── OCR Tier 2（EasyOCR 依赖 torch，体积大）───────
+# easyocr==1.7.1
+# torch==2.3.0              # easyocr 的底层依赖，须单独安装
+
+# ── Formula OCR Tier 3 ────────────────────────────
+# pix2tex==0.1.2            # 需 GPU，禁止 CPU 自动加载
+# nougat-ocr==0.1.17
+
+# ── Mathpix API（Tier 2）─────────────────────────
+# requests==2.32.2

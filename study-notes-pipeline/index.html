@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <!-- 移动端 viewport：前端必须支持 mobile responsive -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Study Notes</title>
+
+  <!-- ════════════════════════════════════════════════════════════
+       最小 reset（规范允许的最小内联 CSS，仅消除默认 margin/padding
+       与设置基础 box-sizing，避免 Tailwind 加载前的布局跳动）
+       ════════════════════════════════════════════════════════════ -->
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { min-height: 100%; }
+  </style>
+
+  <!-- ════════════════════════════════════════════════════════════
+       KaTeX 0.16.9 —— 公式渲染（CSS 必须在 JS 之前引入）
+       版本已固定为 0.16.x；若 CDN 不可达，app.js 中 FormulaBlock
+       会自动降级为显示原始 LaTeX 文本，不会崩溃
+       ════════════════════════════════════════════════════════════ -->
+  <link
+    rel="stylesheet"
+    href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" />
+  <script
+    src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+
+  <!-- ════════════════════════════════════════════════════════════
+       Prism.js 1.29.0 —— 代码高亮
+       顺序：主题 CSS → core JS → 各语言包（core 必须先于语言包）
+       加载的语言：python / javascript / java / c / cpp / bash /
+       json / yaml / sql（与 app.js 中 SUPPORTED_PRISM_LANGS 对应）
+       语言包按依赖顺序排列（c 先于 cpp；javascript 先于 json）
+       ════════════════════════════════════════════════════════════ -->
+  <link
+    rel="stylesheet"
+    href="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/themes/prism-tomorrow.min.css" />
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/prism.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-javascript.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-json.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-java.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-c.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-cpp.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-bash.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-yaml.min.js"></script>
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-sql.min.js"></script>
+
+  <!-- ════════════════════════════════════════════════════════════
+       React 18.3.1 UMD 生产版本 —— 必须在 babel-standalone 与
+       app.js 之前加载；app.js 通过 window.React / window.ReactDOM
+       解构使用（CDN no-build 架构，无 npm/webpack）
+       ════════════════════════════════════════════════════════════ -->
+  <script
+    crossorigin
+    src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+  <script
+    crossorigin
+    src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+
+  <!-- ════════════════════════════════════════════════════════════
+       @babel/standalone 7.24.7 —— 浏览器内编译 app.js 中的 JSX
+       ════════════════════════════════════════════════════════════ -->
+  <script
+    src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js"></script>
+
+  <!-- ════════════════════════════════════════════════════════════
+       Tailwind CDN —— 工具类样式
+       （官方 cdn.tailwindcss.com 不提供 SRI hash，故不加 integrity）
+       ════════════════════════════════════════════════════════════ -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- ════════════════════════════════════════════════════════════
+       自定义样式补充：dark mode CSS 变量覆盖、KaTeX 字体修正、
+       滚动条美化、sticky sidebar、accordion 过渡动画
+       ════════════════════════════════════════════════════════════ -->
+  <link rel="stylesheet" href="/static/styles.css" />
+
+  <!-- ════════════════════════════════════════════════════════════
+       应用入口：type="text/babel" 使 babel-standalone 现场编译 JSX，
+       data-presets="react" 显式指定 JSX 编译 preset
+       ════════════════════════════════════════════════════════════ -->
+  <script type="text/babel" data-presets="react" src="/static/app.js"></script>
+</head>
+<body>
+  <!-- React 挂载点：唯一根节点 -->
+  <div id="root"></div>
+</body>
+</html>

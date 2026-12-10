@@ -1,0 +1,27 @@
+--- PAGE 1 ---
+
+The transport layer provides logical communication between application processes running on different hosts,
+and this chapter focuses on the fundamental principles of reliable data transfer and congestion control.
+We begin by examining the stop-and-wait protocol and its limitations in high-latency network environments,
+then progress to sliding window protocols that allow multiple packets to be in flight simultaneously,
+which dramatically improves throughput on long fat pipes such as transcontinental satellite links.
+Next we study TCP congestion control in detail, including slow start, congestion avoidance,
+fast retransmit and fast recovery mechanisms that together form the modern TCP congestion control engine.
+Finally we compare TCP with UDP and discuss when application developers should choose each protocol.
+
+--- PAGE 2 ---
+
+In sliding window protocols,
+the sender maintains a window
+of packets that may be sent
+without receiving an ACK.
+The window size controls
+the maximum amount of
+unacknowledged data in flight.
+Flow control prevents a
+fast sender from overwhelming
+a slow receiver, whereas
+congestion control prevents
+the network itself from being
+overloaded, protecting all
+sharing flows from collapse.

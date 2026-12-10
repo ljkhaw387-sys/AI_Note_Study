@@ -1,112 +1,112 @@
-# AI Note Study
+# AI Study Notes Pipeline
 
-将 PDF / PPTX 学习资料转化为**可搜索的结构化笔记 Web 应用**的本地优先（local-first）流水线。
+Turn PDF / PPTX course materials into AI-generated study notes — a Flask backend
+with a React 18 CDN frontend (**no build tooling**: no npm/webpack, JSX is
+compiled in the browser via Babel).
 
-上传讲义 → 解析 → 分块 → LLM 摘要 → 合并 → 本地搜索式笔记站点，全程数据留在本机。
+## Features
 
-## 架构
+- **Multi-subject library** — organize materials by subject like a bookshelf.
+  Every subject is a separate `library/<subject>/` workspace; the frontend
+  `SubjectLibraryBar` switches between them with a full page reload.
+- **Multi-file incremental generation** — drop files into a subject's `input/`
+  over time. Unchanged files (SHA256 match in `files_state.json`) are reused
+  with **zero LLM calls**; only new/changed files run the full pipeline.
+  Sections with the same normalized heading are merged across files.
+- **Chapter navigation** — the content area shows one chapter at a time with
+  `‹ previous | chapter name (n/m) | next ›` navigation at the top and bottom.
+  Clicking a sidebar item or a search hit jumps to the right chapter.
+- **Search** — per-subject full-text search over headings, summaries, bullets,
+  and examples (`raw_heading` is indexed too, so searching for a heading name
+  works).
+- **Multi-language code playground** — an IDE-style editor with syntax
+  highlighting (Prism) and run buttons. Python and Java run in a server-side
+  sandbox; JavaScript and HTML run in the browser (sandboxed iframe for HTML).
+  Adding a language = adding one entry to `LANGUAGE_RUNNERS` in `server.py`.
+- **UI internationalization** — Chinese/English UI via the `LANGUAGES`
+  dictionary in `static/app.js`. Adding a language = adding one dictionary
+  entry; every component picks strings through `t(key, params)`.
 
-```
-input/*.pdf|pptx
-   │  parser.py      提取文本/图片/表格，去页眉页脚，双栏检测
-   ▼
-parsed_text.txt
-   │  chunker.py     结构感知分块（12k–20k chars，含 overlap）
-   ▼
-chunks
-   │  llm_engine.py  OpenAI / Anthropic / Gemini 统一接口
-   │                 （retry + 指数退避 + 响应缓存 + JSON 降级）
-   ▼
-chunk summaries
-   │  merger.py      无 LLM 的确定性合并 + 倒排搜索索引
-   ▼
-output/data.json + search_index.json
-   │  server.py      Flask（127.0.0.1）
-   ▼
-React 前端 — 搜索、折叠笔记、代码高亮、KaTeX 公式
-```
-
-## 快速开始
+## Quick Start
 
 ```bash
-cd study-notes-pipeline
-
-# 1. 安装依赖
 pip install -r requirements.txt
 
-# 2. 配置 API key
-cp .env.example .env     # 填入 LLM_PROVIDER 与对应 API key
+# Configure your LLM (see ".env" below)
+# Put PDF/PPTX files into library/<subject>/input/
 
-# 3. 放入学习资料
-#    input/your_file.pdf 或 .pptx
-
-# 4. 运行流水线
-python main.py
-
-# 5. 启动笔记站点
-python server.py          # http://127.0.0.1:5000
+python main.py                 # generate notes (LLM calls)
+python server.py               # serve the UI
+# open http://127.0.0.1:8080
 ```
 
-## 配置（.env）
+The UI can also guide you through first-time setup: with no notes generated
+yet, the page shows a setup panel that handles upload and generation.
 
-| 变量 | 说明 |
-| --- | --- |
-| `LLM_PROVIDER` | `openai` / `anthropic` / `gemini`（必填，非法退出码 2） |
-| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` | 对应 provider 的 key（缺失退出码 3） |
-| `LLM_MODEL_NAME` | 可选，默认 `gpt-4o-mini` / `claude-3-5-haiku` / `gemini-1.5-flash` |
-| `LLM_CONCURRENCY` | 可选，LLM 并发数（默认 3，非法自动回退） |
-
-## 目录结构
+## Project Structure
 
 ```
 study-notes-pipeline/
-├── main.py              # 流水线入口（15 步，原子 checkpoint，断点续跑）
-├── parser.py            # PDF/PPTX 解析（PyMuPDF 主 → pdfplumber 降级）
-├── chunker.py           # 结构感知分块（纯函数，deterministic）
-├── llm_engine.py        # 统一 LLM Provider 层（缓存 + retry + 降级）
-├── merger.py            # 确定性合并 + 倒排搜索索引构建
-├── schemas.py           # Pydantic v2 数据模型
-├── server.py            # Flask 静态/数据服务（路径穿越防御、CORS）
-├── index.html           # React 18 前端入口
-├── static/              # app.js / styles.css
-├── llm_instruction.md   # LLM prompt 模板
-├── tests/               # pytest 测试套件（56 tests）
-├── input/               # 学习资料（gitignore）
-└── output/              # 生成产物（gitignore）
+├── main.py               # Pipeline orchestrator (15 steps, exit codes 0-7)
+├── parser.py             # PDF/PPTX text + image extraction
+├── chunker.py            # Splits parsed text into LLM-sized chunks
+├── llm_engine.py         # Async concurrent LLM calls, checkpointing
+├── merger.py             # Merges chunk results → data.json + search index
+├── schemas.py            # Pydantic schemas (DataSchema, sections, source_file)
+├── llm_instruction.md    # LLM tutor prompt (intentionally kept in Chinese)
+├── server.py             # Flask app: /api/* endpoints + code execution sandbox
+├── index.html            # Single page shell (React/Prism/KaTeX CDNs)
+├── static/
+│   ├── app.js            # All React components (browser-Babel compiled)
+│   └── styles.css        # Full stylesheet
+├── library/<subject>/
+│   ├── input/            # PDF/PPTX sources
+│   └── output/           # data.json, search_index.json, files_state.json,
+│                         # images/, cache/, checkpoints/, logs
+└── tests/                # pytest suite (56 tests)
 ```
 
-## 测试
+## Configuration (.env)
+
+`llm_engine.py` loads `.env` via python-dotenv before reading anything.
+
+| Variable | Meaning |
+| --- | --- |
+| `LLM_PROVIDER` | `anthropic` / `openai` / `gemini` (required) |
+| `LLM_API_KEY` (or provider-specific `*_API_KEY`) | API key |
+| `LLM_MODEL` | Model name |
+| `ANTHROPIC_BASE_URL` | Optional custom base URL (e.g. ILMU endpoint) |
+| `VISION_ENABLED` | `true` to enable the vision pipeline (falls back on failure) |
+
+The web setup panel writes the same configuration for you.
+
+## CLI
 
 ```bash
-cd study-notes-pipeline
-python -m pytest tests/ -v
+python main.py --subject mysubject    # generate notes for one subject
+python -X utf8 server.py              # always use -X utf8 on Windows
 ```
 
-## 退出码
+Exit codes: `0` success · `1` no/invalid input file · `2` bad provider ·
+`3` missing API key · `4` parse failure · `5` all chunks failed · `6` merge
+failure · `7` prompt template validation failure.
 
-| 码 | 含义 |
-| --- | --- |
-| 0 | 成功 |
-| 1 | 输入文件问题 |
-| 2 | LLM_PROVIDER 非法 |
-| 3 | API key 缺失 |
-| 4 | 解析失败 |
-| 5 | 全部 chunk 失败 |
-| 6 | 合并失败 |
-| 7 | 模板渲染失败 |
+## Tests
 
-## 特性
+```bash
+python -X utf8 -m pytest tests/ -q    # 56 tests
+```
 
-- **本地优先**：所有数据（缓存、checkpoint、笔记 JSON）留在本机，不上传
-- **响应缓存**：SHA256 key，重复运行零 LLM 调用
-- **断点续跑**：原子 checkpoint（`.tmp` + rename），中断后重跑跳过已完成步骤
-- **文件变更检测**：输入文件 hash 变化自动清缓存/checkpoint 重跑
-- **优雅降级**：OCR/视觉能力缺失只警告不崩溃；JSON 解析失败走 auto-repair → 重试 → partial parse → 零值兜底
-- **确定性输出**：temperature=0，结构化切分，同一输入同一输出
+## Notes & Gotchas
 
-## 前端
-
-- 搜索（倒排索引，中英文分词一致）
-- 笔记折叠/展开（懒渲染，长文档不卡）
-- 代码高亮（Prism）、公式渲染（KaTeX）
-- 深色/浅色主题
+- **Windows**: always run Python with `-X utf8` (encoding issues otherwise).
+- **Changing `llm_instruction.md`** does **not** auto-regenerate — delete
+  `library/<subject>/output/cache/` first, otherwise results are reused.
+- **Rebuilding a search index** without re-running the LLM: see
+  `merger.build_search_index_from_data()` and write the result to
+  `library/<subject>/output/search_index.json`.
+- **Frontend syntax errors** = white screen (browser Babel compiles `app.js`
+  live). Check the browser console for the error location; verify before
+  committing with any Babel transform of `static/app.js`.
+- `requirements-optional.txt` lists optional OCR tiers (EasyOCR, pix2tex,
+  Mathpix) — install separately if needed.

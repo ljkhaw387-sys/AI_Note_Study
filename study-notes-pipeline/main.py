@@ -382,6 +382,31 @@ def main() -> None:
     """Pipeline 主入口（§六 15 步，严格按序执行）。"""
     start_time = time.time()
 
+    # ── Windows 控制台兼容（cp1252 等非 UTF-8 区域编码）──
+    # main.py 大量 print 中文：在 Windows 默认控制台（cp936/cp1252）之外，
+    # 经管道/重定向运行时 sys.stdout 编码可能无法编码中文，
+    # 首次 print 即抛 UnicodeEncodeError 直接 crash（真实踩坑：
+    # subprocess 管道默认 cp1252）。在一切工作之前重配置标准流。
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None:
+            continue
+        encoding = getattr(stream, "encoding", None) or ""
+        try:
+            "测试".encode(encoding)
+        except (UnicodeEncodeError, LookupError):
+            # 当前编码无法表示中文 → 用 errors=replace 的包装流顶替
+            # （内容不丢，仅无法表示的字符显示为 ?，禁止 crash）
+            import io
+
+            wrapped = io.TextIOWrapper(
+                stream.buffer,
+                encoding="utf-8",
+                errors="replace",
+                line_buffering=getattr(stream, "line_buffering", False),
+            )
+            setattr(sys, stream_name, wrapped)
+
     # ── 命令行解析（--help 在任何目录创建之前生效）──
     build_arg_parser().parse_args()
 

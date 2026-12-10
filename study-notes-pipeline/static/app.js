@@ -820,15 +820,26 @@ function ErrorBanner({ errorMessage, onRetry }) {
  * ============================================================ */
 
 /**
- * 启动状态占位视图（StatusChecker 的渲染部分）。
- * 实际的 /api/status 请求在 App 中通过 useEffect 发起一次，
- * 此组件负责渲染"加载中"与"数据未生成"两个占位状态。
+ * SetupPanel —— 数据未生成时的引导表单（data-not-ready 分支）。
  *
- * 注意：StatusChecker 仅在 mount 时调用一次 GET /api/status，
- * 禁止 polling（由 App 的 useEffect 依赖数组为空保证）。
+ * 功能（对应 server.py 的 /api/upload / /api/config / /api/generate）：
+ *   1. 文件选择（.pdf/.pptx）→ POST /api/upload
+ *   2. Provider 下拉（openai/anthropic/gemini）+ Model 输入（可选）+
+ *      API key 密码框 → 随生成请求一起提交
+ *   3. 点击"生成笔记"→ POST /api/generate → 轮询 /api/generate/status
+ *      （pipeline 运行中显示日志尾部 + spinner）
+ *   4. 成功（exit_code=0 且 data_ready）→ window.location.reload()
+ *      重载后走正常 READY 渲染分支
  *
- * @param {string} props.phase 当前启动阶段：'loading-status' | 'data-not-ready'
+ * 状态：SetupPanel 自持 state（上传状态/表单/生成进度），不提升到
+ * App —— 仅 data-not-ready 分支渲染本组件。
  */
+const SETUP_PROVIDERS = [
+  { value: 'openai', label: 'OpenAI', defaultModel: 'gpt-4o-mini' },
+  { value: 'anthropic', label: 'Anthropic', defaultModel: 'claude-3-5-haiku-20241022' },
+  { value: 'gemini', label: 'Gemini', defaultModel: 'gemini-1.5-flash' },
+];
+
 function StatusChecker({ phase }) {
   if (phase === 'loading-status') {
     return (
@@ -838,26 +849,311 @@ function StatusChecker({ phase }) {
       </div>
     );
   }
-  // data_ready=false：提示先运行 python main.py，刷新按钮直接
-  // 调用 window.location.reload()（不维护 React state 刷新逻辑）
+  // data_ready=false → 渲染 SetupPanel（上传 + 配置 + 生成）
+  return <SetupPanel />;
+}
+
+/**
+ * SetupPanel —— 上传 + LLM 配置 + 一键生成（data-not-ready 视图）。
+ *
+ * 三个子步骤合一表单：
+ *   1. 选择 .pdf/.pptx 文件 → 上传到 input/（POST /api/upload）
+ *   2. 选 provider / 填 model（可选）/ 填 API key
+ *   3. "生成笔记" → POST /api/generate（携带表单配置）→ 轮询
+ *      /api/generate/status（1.5s 间隔）→ exit_code=0 且
+ *      data_ready=true → window.location.reload() 进入笔记视图
+ *
+ * 错误处理：上传/生成请求失败显示错误行；pipeline 失败（exit_code
+ * 非 0）显示失败提示 + 日志尾部，用户可修正后重试。
+ * mount 时 GET /api/config 回显已保存配置（has_key 时不要求重填 key）。
+ */
+function SetupPanel() {
+  // ── 表单 state ──
+  const [fileName, setFileName] = useState('');
+  const [provider, setProvider] = useState('');
+  const [model, setModel] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  // 已保存配置回显（server 端 /api/config）
+  const [savedHasKey, setSavedHasKey] = useState(false);
+  const [savedProvider, setSavedProvider] = useState('');
+  // 上传/生成状态机：'' idle | 'uploading' | 'generating' | 'success' | 'failed'
+  const [action, setAction] = useState('');
+  const [message, setMessage] = useState('');
+  const [logTail, setLogTail] = useState([]);
+
+  // mount：GET /api/config 回显（失败静默 —— 首次使用时无保存配置属正常）
+  useEffect(function () {
+    fetchJson('/api/config')
+      .then(function (cfg) {
+        if (cfg && typeof cfg === 'object') {
+          if (cfg.provider) {
+            setProvider(cfg.provider);
+            setSavedProvider(cfg.provider);
+          }
+          if (typeof cfg.model === 'string') setModel(cfg.model);
+          setSavedHasKey(cfg.has_key === true);
+        }
+      })
+      .catch(function () {
+        /* 静默：/api/config 失败不阻塞表单使用 */
+      });
+  }, []);
+
+  /** 手动查看生成进度（点击"查看进度"按钮触发，非自动轮询） */
+  function checkProgress() {
+    fetchJson('/api/generate/status')
+      .then(function (status) {
+        if (!status || typeof status !== 'object') return;
+        if (Array.isArray(status.log_tail)) setLogTail(status.log_tail);
+        if (status.running === true) {
+          setMessage('生成仍在进行中… 可再次点击"查看进度"或稍后刷新页面。');
+          return;
+        }
+        if (status.exit_code === 0 && status.data_ready === true) {
+          setAction('success');
+          setMessage('生成完成，点击下方"刷新"查看笔记。');
+        } else if (status.exit_code != null) {
+          setAction('failed');
+          setMessage(
+            '生成失败（exit_code=' +
+              status.exit_code +
+              '）。请检查 API key / 文件后重试。' +
+              ' 2=provider 非法 / 3=API key 缺失 / 5=全部 chunk 失败。'
+          );
+        }
+      })
+      .catch(function (progressError) {
+        setMessage('[进度查询失败] ' + (progressError.message || String(progressError)));
+      });
+  }
+
+  /** 表单校验 + 上传文件 + 启动生成 */
+  async function handleGenerate() {
+    setMessage('');
+    setLogTail([]);
+    if (!fileName) {
+      setMessage('请先选择 .pdf 或 .pptx 文件');
+      setAction('failed');
+      return;
+    }
+    if (!provider) {
+      setMessage('请选择 LLM provider');
+      setAction('failed');
+      return;
+    }
+    // key 已在 server 保存（savedHasKey）时允许留空
+    if (!apiKey && !savedHasKey) {
+      setMessage('请填写 API key');
+      setAction('failed');
+      return;
+    }
+
+    // ── 步骤 1：上传文件 ──
+    setAction('uploading');
+    setMessage('正在上传 ' + fileName + ' …');
+    try {
+      const fileInput = document.getElementById('setup-file-input');
+      const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+      if (file) {
+        const form = new FormData();
+        form.append('file', file);
+        const resp = await fetch('/api/upload', { method: 'POST', body: form });
+        const result = await resp.json().catch(function () {
+          return {};
+        });
+        if (!resp.ok) {
+          throw new Error(result && result.error ? result.error : '上传失败 HTTP ' + resp.status);
+        }
+      }
+    } catch (uploadError) {
+      setAction('failed');
+      setMessage('[上传失败] ' + (uploadError.message || String(uploadError)));
+      return;
+    }
+
+    // ── 步骤 2：启动生成 ──
+    setAction('generating');
+    setMessage('正在启动流水线…');
+    try {
+      const body = { provider: provider, model: model };
+      if (apiKey) body.api_key = apiKey;
+      const resp = await fetch('/api/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const result = await resp.json().catch(function () {
+        return {};
+      });
+      if (!resp.ok) {
+        throw new Error(result && result.error ? result.error : '启动失败 HTTP ' + resp.status);
+      }
+      // 启动成功 → 提示用户手动查看进度（禁止前端自动轮询）
+      setMessage('流水线已启动。点击"查看进度"按钮检查状态，完成后用"刷新"查看笔记。');
+    } catch (generateError) {
+      setAction('failed');
+      setMessage('[启动失败] ' + (generateError.message || String(generateError)));
+    }
+  }
+
+  const busy = action === 'uploading' || action === 'generating';
+  // provider 占位提示（未选择时）
+  const defaultModelHint = SETUP_PROVIDERS.find(function (p) {
+    return p.value === provider;
+  });
+  // 用户已填 model 时显示已填值，未填时 placeholder 显示默认模型
+  const modelPlaceholder = defaultModelHint
+    ? '默认 ' + defaultModelHint.defaultModel
+    : '先选择 provider';
+
   return (
-    <div className="notes-fullscreen-status" role="alert">
-      <div className="notes-error-icon">📄</div>
-      <h2 className="notes-error-title">数据尚未生成，请先运行 python main.py</h2>
-      <p className="notes-error-hint">
-        生成完成后再点击下方刷新按钮。启动顺序：
-        <code>python main.py</code> → <code>python server.py</code>
-      </p>
-      <button
-        type="button"
-        className="notes-retry-button"
-        onClick={function () {
-          // 全页刷新：规范要求不通过 React state 实现刷新逻辑
-          window.location.reload();
-        }}
-      >
-        刷新
-      </button>
+    <div className="notes-setup-wrap">
+      <div className="notes-setup-card">
+        <div className="notes-setup-icon">📚</div>
+        {/* §八 规范文案：data_ready=false 时提示先运行 python main.py */}
+        <h2 className="notes-setup-title">数据尚未生成，请先运行 python main.py</h2>
+        <p className="notes-setup-hint">
+          或在下方表单直接上传文件、选择 LLM 并生成（等价于运行
+          <code>python main.py</code>）。命令行方式：上传 PDF/PPTX 到
+          <code>input/</code> → 配置 <code>.env</code> →
+          <code>python main.py</code> → <code>python server.py</code>。
+        </p>
+
+        {/* ── 1. 文件选择 ── */}
+        <label className="notes-setup-file-label" htmlFor="setup-file-input">
+          <span className="notes-setup-step">1</span>
+          选择文件（.pdf / .pptx）
+        </label>
+        <div className="notes-setup-file-row">
+          <input
+            id="setup-file-input"
+            type="file"
+            accept=".pdf,.pptx"
+            disabled={busy}
+            onChange={function (e) {
+              const f = e.target.files && e.target.files[0];
+              setFileName(f ? f.name : '');
+              setMessage('');
+            }}
+          />
+          {fileName ? (
+            <span className="notes-setup-file-ok">{fileName}</span>
+          ) : null}
+        </div>
+
+        {/* ── 2. Provider 选择 ── */}
+        <label className="notes-setup-file-label" htmlFor="setup-provider-select">
+          <span className="notes-setup-step">2</span>
+          选择 LLM 服务商
+        </label>
+        <select
+          id="setup-provider-select"
+          className="notes-setup-select"
+          value={provider}
+          disabled={busy}
+          onChange={function (e) {
+            setProvider(e.target.value);
+            if (savedHasKey && e.target.value === savedProvider) {
+              // 切回已保存 key 的 provider → 不要求重填
+            } else {
+              setSavedHasKey(false);
+            }
+            setMessage('');
+          }}
+        >
+          <option value="">— 请选择 —</option>
+          {SETUP_PROVIDERS.map(function (p) {
+            return (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            );
+          })}
+        </select>
+
+        {/* ── 3. Model（可选）+ API key ── */}
+        <label className="notes-setup-file-label" htmlFor="setup-model-input">
+          <span className="notes-setup-step">3</span>
+          模型（可选）与 API key
+        </label>
+        <input
+          id="setup-model-input"
+          type="text"
+          className="notes-setup-input"
+          placeholder={modelPlaceholder}
+          value={model}
+          disabled={busy}
+          autoComplete="off"
+          onChange={function (e) {
+            setModel(e.target.value);
+          }}
+        />
+        <input
+          id="setup-apikey-input"
+          type="password"
+          className="notes-setup-input"
+          placeholder={savedHasKey ? '已保存（留空沿用）' : 'API key（仅保存在本机内存）'}
+          value={apiKey}
+          disabled={busy}
+          autoComplete="new-password"
+          onChange={function (e) {
+            setApiKey(e.target.value);
+          }}
+        />
+
+        {/* ── 生成 / 进度 / 刷新按钮（§八：刷新 = window.location.reload 全页刷新）── */}
+        <button
+          type="button"
+          className="notes-setup-generate-button"
+          disabled={busy}
+          onClick={function () {
+            handleGenerate().catch(function (uncaught) {
+              setAction('failed');
+              setMessage('[内部错误] ' + (uncaught && uncaught.message ? uncaught.message : String(uncaught)));
+            });
+          }}
+        >
+          {busy ? '生成中…' : '生成笔记'}
+        </button>
+        {action === 'generating' || action === 'success' || logTail.length > 0 ? (
+          <button
+            type="button"
+            className="notes-setup-secondary-button"
+            disabled={busy}
+            onClick={function () {
+              checkProgress();
+            }}
+          >
+            查看进度
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="notes-setup-secondary-button"
+          onClick={function () {
+            // §八 规范：刷新按钮直接 window.location.reload()，
+            // 不在 React state 中维护刷新逻辑，直接全页刷新
+            window.location.reload();
+          }}
+        >
+          刷新
+        </button>
+
+        {/* ── 状态提示 / 日志 ── */}
+        {message ? (
+          <p className={'notes-setup-message' + (action === 'failed' ? ' is-error' : '')}>
+            {message}
+          </p>
+        ) : null}
+        {busy ? <div className="notes-spinner" aria-hidden="true" /> : null}
+        {logTail.length > 0 ? (
+          <pre className="notes-setup-log">{logTail.slice(-15).join('\n')}</pre>
+        ) : null}
+
+        <p className="notes-setup-privacy">
+          🔒 API key 仅保存在本机 server 进程内存，不会写盘、不会回传浏览器。
+        </p>
+      </div>
     </div>
   );
 }

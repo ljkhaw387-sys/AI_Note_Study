@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-llm_engine.py — 统一 LLM Provider 层
+llm_engine.py — Unified LLM Provider Layer
 
-设计要点（对应 SPEC §5.4）：
-- 统一 Provider Interface（LLMEngine 基类），禁止 hardcode 单一厂商
-- 通过 create_llm_engine() 工厂函数实例化，LLM_PROVIDER 非法 → exit(2)
-- 并发控制：asyncio.Semaphore（LLM_CONCURRENCY 校验失败回退默认值 3）
-- Retry：指数退避 + jitter，可重试（429/5xx/网络错误/超时），不可重试（400/401/403）
-- Response Cache：SHA256("\n---\n".join([provider, model, system, prompt])) 作为 key
-  （必须使用 "\n---\n" 分隔符，防止无分隔符拼接导致 hash 碰撞）
-- generate_json 失败降级：auto repair → 1 次额外 LLM 重试 → partial parse → 全零值合法 dict
-  （此降级流程与全局 HTTP retry 规则隔离，互不冲突）
+Design highlights (per SPEC §5.4):
+- Unified Provider Interface (LLMEngine base class); hardcoding a single vendor is forbidden
+- Instantiated via the create_llm_engine() factory; invalid LLM_PROVIDER → exit(2)
+- Concurrency control: asyncio.Semaphore (falls back to the default of 3 if LLM_CONCURRENCY
+  fails validation)
+- Retry: exponential backoff + jitter; retryable (429/5xx/network errors/timeouts),
+  non-retryable (400/401/403)
+- Response Cache: SHA256("\n---\n".join([provider, model, system, prompt])) as the key
+  (the "\n---\n" separator is mandatory to prevent hash collisions from
+  uns separated concatenation)
+- generate_json failure degradation: auto repair → 1 extra LLM retry → partial parse →
+  a valid all-zero-values dict
+  (this degradation flow is isolated from the global HTTP retry rules; they never conflict)
 
-所有 LLM 请求：temperature=0（默认），保证确定性输出。
+All LLM requests: temperature=0 (default), guaranteeing deterministic output.
 """
 
 from __future__ import annotations
@@ -34,21 +38,22 @@ from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger("llm_engine")
 
-# ── Retry 参数（SPEC §5.4）────────────────────────────────────────
-MAX_RETRIES = 3            # 最大尝试次数（含首次）
-BASE_DELAY_SECONDS = 1.0   # 退避基准延迟
-MAX_DELAY_SECONDS = 30.0   # 延迟上限
-JITTER_RANGE = 0.5         # ±0.5s 抖动范围
+# ── Retry parameters (SPEC §5.4) ──────────────────────────────────
+MAX_RETRIES = 3            # Maximum number of attempts (including the first)
+BASE_DELAY_SECONDS = 1.0   # Base backoff delay
+MAX_DELAY_SECONDS = 30.0   # Upper bound on the delay
+JITTER_RANGE = 0.5         # ±0.5s jitter range
 
-# 可重试 HTTP 状态码（限流与服务端错误）
+# Retryable HTTP status codes (rate limiting and server-side errors)
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-# 不可重试 HTTP 状态码（请求本身有误，重试无意义，立即抛出）
+# Non-retryable HTTP status codes (the request itself is malformed; retrying is
+# pointless, so raise immediately)
 NON_RETRYABLE_STATUS_CODES = {400, 401, 403}
 
-# 请求超时（秒）；超时视为可重试错误
+# Request timeout (seconds); timeouts are treated as retryable errors
 REQUEST_TIMEOUT_SECONDS = 120
 
-# ── Provider 默认模型（SPEC §5.4）──────────────────────────────────
+# ── Provider default models (SPEC §5.4) ───────────────────────────
 DEFAULT_MODELS = {
     "openai": "gpt-4o-mini",
     "anthropic": "claude-3-5-haiku-20241022",
@@ -57,7 +62,8 @@ DEFAULT_MODELS = {
 
 
 class LLMError(Exception):
-    """LLM 请求失败异常。status_code 为 HTTP 状态码（网络错误时为 None）。"""
+    """Exception raised when an LLM request fails. status_code is the HTTP status
+    code (None for network errors)."""
 
     def __init__(self, message: str, status_code: Optional[int] = None):
         super().__init__(message)
@@ -65,10 +71,11 @@ class LLMError(Exception):
 
 
 def _compute_delay(attempt: int) -> float:
-    """计算指数退避延迟（含 jitter，恒为正）。
+    """Compute the exponential backoff delay (with jitter, always positive).
 
-    delay = min(BASE * 2^attempt, MAX) + uniform(-JITTER, JITTER)，下限 0.1s。
-    暴露为模块级函数便于测试验证退避公式。
+    delay = min(BASE * 2^attempt, MAX) + uniform(-JITTER, JITTER), with a floor
+    of 0.1s. Exposed as a module-level function so tests can verify the backoff
+    formula.
     """
     delay = min(
         BASE_DELAY_SECONDS * (2 ** attempt), MAX_DELAY_SECONDS
@@ -77,11 +84,13 @@ def _compute_delay(attempt: int) -> float:
 
 
 def resolve_concurrency() -> int:
-    """读取并校验 LLM_CONCURRENCY 环境变量。
+    """Read and validate the LLM_CONCURRENCY environment variable.
 
-    非正整数或解析失败（如 "abc"、"0"、负数）→ WARNING log + 回退默认值 3。
-    禁止 crash：asyncio.Semaphore(0) 会导致所有 chunk 永久阻塞，
-    Semaphore(-1) 直接抛 ValueError，必须在初始化前校验。
+    Non-positive integers or parse failures (e.g. "abc", "0", negative values)
+    → WARNING log + fall back to the default of 3. Never crash:
+    asyncio.Semaphore(0) would permanently block every chunk, and
+    Semaphore(-1) raises ValueError outright, so validation must happen
+    before initialization.
     """
     raw = os.getenv("LLM_CONCURRENCY")
     if raw is None:
@@ -89,46 +98,53 @@ def resolve_concurrency() -> int:
     try:
         value = int(raw)
     except (TypeError, ValueError):
-        logger.warning("LLM_CONCURRENCY 值非法 %r，回退至默认值 3", raw)
+        logger.warning("Invalid LLM_CONCURRENCY value %r, falling back to default 3", raw)
         return 3
     if value <= 0:
-        logger.warning("LLM_CONCURRENCY 必须为正整数，当前 %r，回退至默认值 3", raw)
+        logger.warning("LLM_CONCURRENCY must be a positive integer, got %r, falling back to default 3", raw)
         return 3
     return value
 
 
 def _cache_key(provider: str, model: str, system: str, prompt: str) -> str:
-    """生成响应缓存 key。
+    """Generate the response cache key.
 
-    必须使用 "\\n---\\n" 作为字段分隔符再计算 SHA256，
-    禁止无分隔符直接拼接（防止 "abc"+"def" 与 "ab"+"cdef" 碰撞）。
+    Must use "\\n---\\n" as the field separator before computing SHA256;
+    concatenating without a separator is forbidden (it would let "abc"+"def"
+    collide with "ab"+"cdef").
     """
     joined = "\n---\n".join([provider, model, system, prompt])
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
-    """原子写入 JSON：先写 .tmp，再 rename 替换，防止进程中断时文件损坏。"""
+    """Atomically write JSON: write to .tmp first, then replace, preventing file
+    corruption if the process is interrupted.
+
+    os.replace: cross-platform atomic replacement (on Windows, Path.rename
+    raises FileExistsError WinError 183 when the target already exists).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(".tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    tmp_path.rename(path)
+    os.replace(tmp_path, path)
 
 
-# ── JSON 修复工具（generate_json 降级流程第 ① 步）─────────────────
+# ── JSON repair utilities (step ① of the generate_json degradation flow) ──
 
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 
 def _extract_json_substring(text: str) -> Optional[str]:
-    """从 LLM 输出中提取最外层 JSON 对象子串。
+    """Extract the outermost JSON object substring from LLM output.
 
-    处理常见情况：输出被 Markdown 代码块包裹、前后带解释文字。
+    Handles common cases: output wrapped in Markdown code fences, or surrounded
+    by explanatory text.
     """
     if not text:
         return None
-    # 剥离 Markdown 代码块标记（```json ... ``` 或 ``` ... ```）
+    # Strip Markdown code fence markers (```json ... ``` or ``` ... ```)
     stripped = re.sub(r"```(?:json)?\s*", "", text)
     stripped = stripped.replace("```", "")
     start = stripped.find("{")
@@ -139,24 +155,25 @@ def _extract_json_substring(text: str) -> Optional[str]:
 
 
 def _auto_repair_json(text: str) -> Optional[dict]:
-    """auto repair：提取 JSON 子串 + 修复常见语法错误（末尾逗号、缺失引号）。
+    """Auto repair: extract the JSON substring and fix common syntax errors
+    (trailing commas, missing quotes).
 
-    返回解析后的 dict；无法修复时返回 None。
+    Returns the parsed dict; returns None when repair is impossible.
     """
-    # 直接解析（最快路径）
+    # Fast path: parse directly
     try:
         obj = json.loads(text)
         if isinstance(obj, dict):
             return obj
     except (json.JSONDecodeError, ValueError):
         pass
-    # 提取子串后重试
+    # Retry after extracting the substring
     candidate = _extract_json_substring(text)
     if candidate is None:
         return None
     for attempt_text in (
         candidate,
-        # 修复末尾逗号：{"a": 1,} / [1, 2,]
+        # Fix trailing commas: {"a": 1,} / [1, 2,]
         _TRAILING_COMMA_RE.sub(r"\1", candidate),
     ):
         try:
@@ -169,7 +186,8 @@ def _auto_repair_json(text: str) -> Optional[dict]:
 
 
 def _zero_value(annotation) -> object:
-    """按字段类型返回零值（partial parse 时替换无效字段）。"""
+    """Return the zero value for a field's type (used to replace invalid fields
+    during partial parse)."""
     origin = getattr(annotation, "__origin__", None)
     if origin is list:
         return []
@@ -179,14 +197,15 @@ def _zero_value(annotation) -> object:
         return 0.0
     if annotation is bool:
         return False
-    # str / Optional[str] / 其他类型统一用空字符串
+    # str / Optional[str] / other types all use an empty string
     return ""
 
 
 def _partial_validate(schema: type[BaseModel], data: object) -> dict:
-    """fallback partial parse：逐字段单独 validate。
+    """Fallback partial parse: validate each field individually.
 
-    有效字段保留，无效字段替换为类型零值，记录 WARNING。返回合法 dict。
+    Valid fields are kept; invalid fields are replaced with their type's zero
+    value and a WARNING is logged. Returns a valid dict.
     """
     fields = schema.model_fields
     zeros = {name: _zero_value(f.annotation) for name, f in fields.items()}
@@ -202,21 +221,23 @@ def _partial_validate(schema: type[BaseModel], data: object) -> dict:
                 result[name] = data[name]
             except ValidationError:
                 logger.warning(
-                    "partial parse：字段 %r 无效，替换为零值 %r", name, zeros[name]
+                    "partial parse: field %r is invalid, replacing with zero value %r",
+                    name, zeros[name],
                 )
     return result
 
 
 class LLMEngine:
-    """统一 LLM Provider 抽象基类。
+    """Abstract base class for the unified LLM provider interface.
 
-    子类只需实现：
-    - PROVIDER：provider 标识字符串（用于 cache key / 日志）
-    - _build_request()：构造 (url, headers, payload)
-    - _extract_content()：从响应 JSON 中提取文本内容
+    Subclasses only need to implement:
+    - PROVIDER: the provider identifier string (used for cache keys / logging)
+    - _build_request(): construct (url, headers, payload)
+    - _extract_content(): extract the text content from the response JSON
 
-    HTTP 传输统一走 self._request()（可被测试 monkeypatch），
-    retry / cache / 并发控制 / generate_json 降级均由基类统一实现。
+    HTTP transport goes through self._request() uniformly (which tests can
+    monkeypatch); retry / cache / concurrency control / generate_json
+    degradation are all implemented by the base class.
     """
 
     PROVIDER: str = "base"
@@ -231,34 +252,39 @@ class LLMEngine:
         self.model = model
         self.api_key = api_key
         self.cache_dir = Path(cache_dir) if cache_dir else Path("output/cache")
-        # 并发数在构造前必须已校验为正整数（由 resolve_concurrency / 调用方保证）
+        # Concurrency must have been validated as a positive integer before
+        # construction (guaranteed by resolve_concurrency / the caller)
         if concurrency <= 0:
-            logger.warning("concurrency 非法 %r，回退至 3", concurrency)
+            logger.warning("Invalid concurrency %r, falling back to 3", concurrency)
             concurrency = 3
         self.concurrency = concurrency
         self._semaphore = asyncio.Semaphore(concurrency)
-        # 缓存命中计数（§12 完成摘要统计用，替代耗时启发式判断）
+        # Cache hit counter (for the §12 completion summary stats, replacing
+        # timing-based heuristics)
         self.cache_hits = 0
 
-    # ── 子类接口 ──────────────────────────────────────────────────
+    # ── Subclass interface ─────────────────────────────────────────
 
     def _build_request(
         self, prompt: str, system: str, temperature: float, max_tokens: int
     ) -> tuple[str, dict, dict]:
-        """返回 (url, headers, payload)。子类必须实现。"""
+        """Return (url, headers, payload). Must be implemented by subclasses."""
         raise NotImplementedError
 
     def _extract_content(self, response_json: dict) -> str:
-        """从 provider 响应 JSON 中提取文本内容。子类必须实现。"""
+        """Extract the text content from the provider's response JSON.
+        Must be implemented by subclasses."""
         raise NotImplementedError
 
-    # ── HTTP 传输层（可 monkeypatch）────────────────────────────────
+    # ── HTTP transport layer (monkeypatchable) ─────────────────────
 
     async def _request(self, url: str, headers: dict, payload: dict) -> str:
-        """执行单次 HTTP POST 请求并返回提取后的文本内容。
+        """Execute a single HTTP POST request and return the extracted text
+        content.
 
-        非 2xx 响应抛出 LLMError（携带 status_code），
-        网络错误 / 超时直接抛出原始异常（由上层 retry 逻辑判定可重试性）。
+        Non-2xx responses raise LLMError (carrying status_code); network errors /
+        timeouts raise the original exception directly (retryability is decided
+        by the retry logic above).
         """
         timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
         async with aiohttp.ClientSession() as session:
@@ -266,7 +292,7 @@ class LLMEngine:
                 body = await resp.text()
                 if resp.status in NON_RETRYABLE_STATUS_CODES:
                     raise LLMError(
-                        f"HTTP {resp.status}（不可重试）: {body[:300]}", resp.status
+                        f"HTTP {resp.status} (non-retryable): {body[:300]}", resp.status
                     )
                 if resp.status >= 400:
                     raise LLMError(
@@ -275,16 +301,17 @@ class LLMEngine:
                 try:
                     response_json = json.loads(body)
                 except (json.JSONDecodeError, ValueError) as e:
-                    raise LLMError(f"响应非合法 JSON: {e}", resp.status) from e
+                    raise LLMError(f"Response is not valid JSON: {e}", resp.status) from e
                 return self._extract_content(response_json)
 
-    # ── Retry 判定 ────────────────────────────────────────────────
+    # ── Retry classification ──────────────────────────────────────
 
     def _is_retryable(self, exc: Exception) -> bool:
-        """判定异常是否可重试（仅作用于 HTTP 传输层）。"""
+        """Determine whether an exception is retryable (applies only to the
+        HTTP transport layer)."""
         if isinstance(exc, LLMError):
             return exc.status_code in RETRYABLE_STATUS_CODES
-        # 网络连接错误 / 超时 → 可重试
+        # Network connection errors / timeouts → retryable
         if isinstance(exc, (aiohttp.ClientConnectionError, asyncio.TimeoutError)):
             return True
         return False
@@ -292,10 +319,10 @@ class LLMEngine:
     async def _request_with_retry(
         self, url: str, headers: dict, payload: dict
     ) -> str:
-        """带全局 retry 的请求（指数退避 + jitter）。
+        """Request with global retry (exponential backoff + jitter).
 
-        可重试：HTTP 429/500/502/503/504、连接错误、超时
-        不可重试：HTTP 400/401/403 → 立即抛出
+        Retryable: HTTP 429/500/502/503/504, connection errors, timeouts
+        Non-retryable: HTTP 400/401/403 → raise immediately
         """
         last_exc: Exception | None = None
         for attempt in range(MAX_RETRIES):
@@ -303,23 +330,24 @@ class LLMEngine:
                 return await self._request(url, headers, payload)
             except Exception as exc:
                 if not self._is_retryable(exc):
-                    # 不可重试错误（如 401），立即抛出
+                    # Non-retryable error (e.g. 401), raise immediately
                     raise
                 last_exc = exc
                 delay = _compute_delay(attempt)
                 logger.warning(
-                    "[%s] 第 %d/%d 次请求失败：%s，%.1fs 后重试",
+                    "[%s] Request attempt %d/%d failed: %s, retrying in %.1fs",
                     self.PROVIDER, attempt + 1, MAX_RETRIES, exc, delay,
                 )
                 await asyncio.sleep(delay)
-        # 重试耗尽，抛出最后一次异常
+        # Retries exhausted; raise the last exception
         assert last_exc is not None
         raise last_exc
 
-    # ── 缓存 ──────────────────────────────────────────────────────
+    # ── Cache ─────────────────────────────────────────────────────
 
     def _cache_read(self, key: str) -> Optional[str]:
-        """读取缓存命中；文件不存在或损坏返回 None（视为 miss，禁止 crash）。"""
+        """Read a cache hit; return None if the file is missing or corrupted
+        (treated as a miss — never crash)."""
         cache_path = self.cache_dir / f"{key}.json"
         if not cache_path.exists():
             return None
@@ -331,13 +359,14 @@ class LLMEngine:
                 logger.info("[CACHE HIT] key=%s...", key[:12])
                 self.cache_hits += 1
                 return response
-            logger.warning("缓存文件格式异常 %s，视为 miss", cache_path)
+            logger.warning("Malformed cache file %s, treating as a miss", cache_path)
         except (OSError, json.JSONDecodeError, ValueError) as e:
-            logger.warning("读取缓存失败 %s：%s，视为 miss", cache_path, e)
+            logger.warning("Failed to read cache %s: %s, treating as a miss", cache_path, e)
         return None
 
     def _cache_write(self, key: str, response: str) -> None:
-        """写入响应缓存（原子写入）。失败仅 WARNING，不影响主流程。"""
+        """Write the response cache (atomic write). Failures only log a WARNING
+        and never affect the main flow."""
         entry = {
             "cache_key": key,
             "provider": self.PROVIDER,
@@ -348,9 +377,9 @@ class LLMEngine:
         try:
             _atomic_write_json(self.cache_dir / f"{key}.json", entry)
         except OSError as e:
-            logger.warning("写入缓存失败：%s（忽略，继续主流程）", e)
+            logger.warning("Failed to write cache: %s (ignored, continuing main flow)", e)
 
-    # ── 公开 API ──────────────────────────────────────────────────
+    # ── Public API ────────────────────────────────────────────────
 
     async def generate(
         self,
@@ -359,7 +388,8 @@ class LLMEngine:
         temperature: float = 0,
         max_tokens: int = 2048,
     ) -> str:
-        """生成文本。缓存命中直接返回（不发 HTTP）；未命中经 retry 后写入缓存。"""
+        """Generate text. A cache hit returns directly (no HTTP); a miss goes
+        through retry and is then written to the cache."""
         key = _cache_key(self.PROVIDER, self.model, system, prompt)
         cached = self._cache_read(key)
         if cached is not None:
@@ -378,15 +408,20 @@ class LLMEngine:
         schema: type[BaseModel],
         max_tokens: int = 2048,
     ) -> dict:
-        """生成并验证 JSON。返回 schema.model_validate(...) 后的 dict。
+        """Generate and validate JSON. Returns the dict from
+        schema.model_validate(...).
 
-        降级流程（与全局 retry 规则隔离，ValidationError 不触发 HTTP 重试）：
-        ① auto repair（提取 JSON 子串、修复末尾逗号等）
-        ② auto repair 仍失败 → 额外调用 LLM 最多 1 次（不计入全局 MAX_RETRIES）
-        ③ fallback partial parse（逐字段 validate，无效字段替换为类型零值）
-        ④ 全部失败 → 返回全零值的合法 schema dict，workflow 继续，禁止 crash
+        Degradation flow (isolated from the global retry rules; ValidationError
+        never triggers an HTTP retry):
+        ① auto repair (extract the JSON substring, fix trailing commas, etc.)
+        ② auto repair still fails → at most 1 extra LLM call (not counted toward
+          the global MAX_RETRIES)
+        ③ fallback partial parse (validate field by field; replace invalid
+          fields with their type's zero value)
+        ④ everything fails → return a valid all-zero-values schema dict; the
+          workflow continues — never crash
         """
-        # 第一次调用（内部含 HTTP 层 retry + cache）
+        # First call (internally includes HTTP-layer retry + cache)
         raw = await self.generate(prompt, system, temperature=0, max_tokens=max_tokens)
 
         parsed = _auto_repair_json(raw)
@@ -394,18 +429,19 @@ class LLMEngine:
             try:
                 return schema.model_validate(parsed).model_dump()
             except ValidationError:
-                # JSON 合法但 schema 不符 → 转入 ③ partial parse
-                logger.warning("JSON 可解析但 schema 验证失败，进入 partial parse")
+                # JSON is valid but does not match the schema → go to ③ partial parse
+                logger.warning("JSON parsed but schema validation failed, entering partial parse")
 
-        # ② auto repair 后仍无法得到可解析 JSON → 额外 1 次 LLM 调用
+        # ② Still no parseable JSON after auto repair → 1 extra LLM call
         if parsed is None:
             repair_prompt = (
                 prompt
-                + "\n\n---\n【重要】上一次输出不是合法 JSON 或无法解析。"
-                "请重新输出，严格输出合法 JSON，不得包含任何前导文字、"
-                "解释文字或 Markdown 代码块标记。"
+                + "\n\n---\n[IMPORTANT] The previous output was not valid JSON or "
+                "could not be parsed. Please output again, strictly as valid JSON, "
+                "with no leading text, explanatory text, or Markdown code fence "
+                "markers."
             )
-            logger.warning("auto repair 失败，执行 1 次降级重试（不计入全局 MAX_RETRIES）")
+            logger.warning("auto repair failed, running 1 degradation retry (not counted toward global MAX_RETRIES)")
             raw2 = await self.generate(
                 repair_prompt, system, temperature=0, max_tokens=max_tokens
             )
@@ -414,24 +450,28 @@ class LLMEngine:
                 try:
                     return schema.model_validate(parsed).model_dump()
                 except ValidationError:
-                    logger.warning("降级重试输出 schema 验证失败，进入 partial parse")
+                    logger.warning("degradation retry output failed schema validation, entering partial parse")
 
-        # ③ partial parse：逐字段 validate
+        # ③ partial parse: validate field by field
         partial = _partial_validate(schema, parsed if isinstance(parsed, dict) else {})
         try:
             return schema.model_validate(partial).model_dump()
         except ValidationError:
-            # ④ 全部失败 → 返回全零值合法 dict
-            logger.warning("partial parse 仍失败，返回全零值 schema dict")
+            # ④ everything failed → return a valid all-zero-values dict
+            logger.warning("partial parse still failed, returning an all-zero-values schema dict")
             zeros = {name: _zero_value(f.annotation) for name, f in schema.model_fields.items()}
             return schema.model_validate(zeros).model_dump()
 
 
 class OpenAIEngine(LLMEngine):
-    """OpenAI Chat Completions provider。"""
+    """OpenAI Chat Completions provider."""
 
     PROVIDER = "openai"
     API_URL = "https://api.openai.com/v1/chat/completions"
+    # Optional base URL override (self-hosted gateway / proxy scenarios):
+    # when OPENAI_BASE_URL is set it takes precedence over the official endpoint
+    # (a trailing /v1/chat/completions is appended automatically)
+    BASE_URL_ENV = "OPENAI_BASE_URL"
 
     def _build_request(
         self, prompt: str, system: str, temperature: float, max_tokens: int
@@ -449,24 +489,47 @@ class OpenAIEngine(LLMEngine):
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        return self.API_URL, headers, payload
+        return self._resolve_url("chat/completions"), headers, payload
+
+    def _resolve_url(self, path: str) -> str:
+        """Resolve the actual request endpoint from the OPENAI_BASE_URL
+        environment variable.
+
+        - Not set → official endpoint (API_URL)
+        - Set to a full URL (path already included, e.g. .../v1/chat/completions)
+          → use as-is
+        - Set to a base (e.g. https://gw.example.com/v1) → append path
+        """
+        base = os.getenv(self.BASE_URL_ENV)
+        if not base:
+            return self.API_URL
+        base = base.rstrip("/")
+        if base.endswith("/chat/completions"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/{path}"
+        return f"{base}/v1/{path}"
 
     def _extract_content(self, response_json: dict) -> str:
-        # 标准响应结构：choices[0].message.content
+        # Standard response structure: choices[0].message.content
         choices = response_json.get("choices") or []
         if choices:
             message = choices[0].get("message") or {}
             content = message.get("content")
             if isinstance(content, str):
                 return content
-        raise LLMError(f"OpenAI 响应结构异常: {json.dumps(response_json, ensure_ascii=False)[:300]}")
+        raise LLMError(f"Unexpected OpenAI response structure: {json.dumps(response_json, ensure_ascii=False)[:300]}")
 
 
 class AnthropicEngine(LLMEngine):
-    """Anthropic Messages API provider。"""
+    """Anthropic Messages API provider."""
 
     PROVIDER = "anthropic"
     API_URL = "https://api.anthropic.com/v1/messages"
+    # Optional base URL override (Anthropic-compatible gateway, e.g.
+    # api.ilmu.ai/anthropic): when ANTHROPIC_BASE_URL is set it takes precedence
+    # over the official endpoint (a trailing /v1/messages is appended automatically)
+    BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 
     def _build_request(
         self, prompt: str, system: str, temperature: float, max_tokens: int
@@ -483,10 +546,30 @@ class AnthropicEngine(LLMEngine):
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
-        return self.API_URL, headers, payload
+        return self._resolve_url("messages"), headers, payload
+
+    def _resolve_url(self, path: str) -> str:
+        """Resolve the actual request endpoint from the ANTHROPIC_BASE_URL
+        environment variable.
+
+        - Not set → official endpoint (API_URL)
+        - Set to a full URL (path already included, e.g. .../v1/messages)
+          → use as-is
+        - Set to a base (e.g. https://gw.example.com/anthropic) → append
+          /v1/messages
+        """
+        base = os.getenv(self.BASE_URL_ENV)
+        if not base:
+            return self.API_URL
+        base = base.rstrip("/")
+        if base.endswith(f"/{path}"):
+            return base
+        if base.endswith("/v1"):
+            return f"{base}/{path}"
+        return f"{base}/v1/{path}"
 
     def _extract_content(self, response_json: dict) -> str:
-        # 标准响应结构：content[0].text（拼接所有 text 块）
+        # Standard response structure: content[0].text (concatenate all text blocks)
         content_blocks = response_json.get("content") or []
         texts = [
             block.get("text", "")
@@ -495,11 +578,12 @@ class AnthropicEngine(LLMEngine):
         ]
         if texts:
             return "".join(texts)
-        raise LLMError(f"Anthropic 响应结构异常: {json.dumps(response_json, ensure_ascii=False)[:300]}")
+        raise LLMError(f"Unexpected Anthropic response structure: {json.dumps(response_json, ensure_ascii=False)[:300]}")
 
 
 class GeminiEngine(LLMEngine):
-    """Google Gemini generateContent provider（新版 google-genai 对应的 REST 端点）。"""
+    """Google Gemini generateContent provider (the REST endpoint corresponding
+    to the new google-genai SDK)."""
 
     PROVIDER = "gemini"
     API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -523,7 +607,8 @@ class GeminiEngine(LLMEngine):
         return url, headers, payload
 
     def _extract_content(self, response_json: dict) -> str:
-        # 标准响应结构：candidates[0].content.parts[*].text（拼接所有 part）
+        # Standard response structure: candidates[0].content.parts[*].text
+        # (concatenate all parts)
         candidates = response_json.get("candidates") or []
         if candidates:
             parts = (candidates[0].get("content") or {}).get("parts") or []
@@ -534,10 +619,10 @@ class GeminiEngine(LLMEngine):
             ]
             if texts:
                 return "".join(texts)
-        raise LLMError(f"Gemini 响应结构异常: {json.dumps(response_json, ensure_ascii=False)[:300]}")
+        raise LLMError(f"Unexpected Gemini response structure: {json.dumps(response_json, ensure_ascii=False)[:300]}")
 
 
-# ── Provider 环境变量与 key 的映射 ─────────────────────────────────
+# ── Mapping of provider env variables to API keys ────────────────
 PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
@@ -552,26 +637,29 @@ ENGINE_CLASSES = {
 
 
 def create_llm_engine(cache_dir: Path | None = None) -> LLMEngine:
-    """工厂函数：按 LLM_PROVIDER 环境变量实例化对应 engine。
+    """Factory function: instantiate the matching engine from the LLM_PROVIDER
+    environment variable.
 
-    - LLM_PROVIDER 未设置或非法 → logging.error + sys.exit(2)
-    - 对应 API Key 缺失 → logging.error + sys.exit(3)
-    - 禁止 silent fallback 至任意 provider
-    - LLM_MODEL_NAME 未设置时使用各 provider 默认模型
+    - LLM_PROVIDER unset or invalid → logging.error + sys.exit(2)
+    - Corresponding API key missing → logging.error + sys.exit(3)
+    - Silent fallback to any provider is forbidden
+    - When LLM_MODEL_NAME is unset, each provider's default model is used
     """
     provider = os.getenv("LLM_PROVIDER")
     if not provider or provider not in ENGINE_CLASSES:
-        logging.getLogger("llm_engine").error("LLM_PROVIDER 未设置或非法: %r", provider)
+        logging.getLogger("llm_engine").error("LLM_PROVIDER unset or invalid: %r", provider)
         sys.exit(2)
 
-    # 模型名：环境变量优先，否则 provider 默认值
+    # Model name: environment variable takes precedence, otherwise the
+    # provider's default
     model = os.getenv("LLM_MODEL_NAME") or DEFAULT_MODELS[provider]
 
-    # API Key 校验（缺失 → exit(3)）
+    # API key validation (missing → exit(3))
     api_key = os.getenv(PROVIDER_ENV_KEYS[provider], "")
     if not api_key:
         logging.getLogger("llm_engine").error(
-            "API Key 缺失：%s 未设置（provider=%s）", PROVIDER_ENV_KEYS[provider], provider
+            "API key missing: %s is not set (provider=%s)",
+            PROVIDER_ENV_KEYS[provider], provider,
         )
         sys.exit(3)
 
@@ -583,7 +671,7 @@ def create_llm_engine(cache_dir: Path | None = None) -> LLMEngine:
         concurrency=resolve_concurrency(),
     )
     logging.getLogger("llm_engine").info(
-        "LLM engine 初始化：provider=%s model=%s concurrency=%d",
+        "LLM engine initialized: provider=%s model=%s concurrency=%d",
         provider, model, engine.concurrency,
     )
     return engine

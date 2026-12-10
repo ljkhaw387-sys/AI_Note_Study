@@ -1,18 +1,25 @@
 # -*- coding: utf-8 -*-
-"""server.py — 本地 Web 服务（§七 规范）
+"""server.py — Local web server (§7 spec + multi-subject library + code sandbox)
 
-职责：
-    - 提供 index.html / static 资源 / data.json / search_index.json / 图片
-    - /api/images/ 路径穿越防御 + 404 JSON（禁止 Flask 默认 HTML 错误页）
-    - /api/status 系统状态
-    - 动态 CORS（仅允许 http://localhost[:port]，禁止 *）
+Responsibilities:
+    - Serve index.html / static assets / data.json / search_index.json / images
+    - /api/images/ path traversal defense + 404 JSON (no Flask default HTML error pages)
+    - /api/status system status (?subject= selects subject, default "default")
+    - /api/library list all subjects (library bookshelf)
+    - /api/run restricted Python sandbox execution (run code blocks from notes)
+    - Dynamic CORS (only http://localhost[:port] allowed, no *)
 
-监听地址：
-    - SERVER_HOST 环境变量，默认 127.0.0.1（禁止默认 0.0.0.0）
-    - SERVER_PORT 环境变量，默认 8080
+Multi-subject (library mode):
+    - Subject directories: library/<subject>/ (input/ + output/)
+    - All read endpoints accept ?subject= parameter (default "default")
+    - Write endpoints (upload/generate) accept a subject field in the JSON body
 
-用户操作（§一）：
-    python server.py → 浏览器访问 http://localhost:8080
+Listen address:
+    - SERVER_HOST env var, default 127.0.0.1 (default 0.0.0.0 is forbidden)
+    - SERVER_PORT env var, default 8080
+
+User flow (§1):
+    python server.py → open http://localhost:8080 in a browser
 """
 
 from __future__ import annotations
@@ -21,32 +28,59 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 
-# ── python-dotenv：在读取 SERVER_HOST / SERVER_PORT 之前加载 .env ──
+# ── python-dotenv: load .env before reading SERVER_HOST / SERVER_PORT ──
 try:
     from dotenv import load_dotenv
 
     load_dotenv()
 except ImportError:
-    # python-dotenv 未安装 → 忽略，直接使用进程环境变量
+    # python-dotenv not installed → ignore, fall back to process env vars
     pass
 
-# ── 项目根目录与关键路径 ──
+# ── Project root and key paths ──
 PROJECT_ROOT = Path(__file__).resolve().parent
-OUTPUT_DIR = PROJECT_ROOT / "output"
-IMAGES_ROOT = (OUTPUT_DIR / "images").resolve()
+LIBRARY_ROOT = PROJECT_ROOT / "library"
+DEFAULT_SUBJECT = "default"
 STATIC_DIR = PROJECT_ROOT / "static"
 INDEX_HTML = PROJECT_ROOT / "index.html"
-INPUT_DIR = PROJECT_ROOT / "input"
 
-app = Flask(__name__)  # static 文件由显式路由提供，禁用 Flask 默认 static 路由
+# Subject name validity (consistent with main.py _valid_subject: no path separators/dots allowed)
+_SUBJECT_RE = re.compile(r"^[A-Za-z0-9_\-一-鿿]{1,64}$")
 
-# 预判 mimetypes（Windows 注册表可能缺失 .png 等映射，防御性补充）
+
+def _valid_subject(subject: str) -> bool:
+    return bool(subject) and _SUBJECT_RE.fullmatch(subject) is not None
+
+
+def _subject_output(subject: str) -> Path:
+    """Return the subject's output directory (must pass _valid_subject before calling)."""
+    return LIBRARY_ROOT / subject / "output"
+
+
+def _current_subject() -> str:
+    """Read the subject name from request query/body (default "default"; invalid values fall back to default)."""
+    subject = (request.args.get("subject") or "").strip()
+    if not subject:
+        payload = request.get_json(silent=True)
+        if isinstance(payload, dict):
+            subject = str(payload.get("subject", "")).strip()
+    if _valid_subject(subject):
+        return subject
+    return DEFAULT_SUBJECT
+
+app = Flask(__name__)  # static files served by explicit routes; Flask's default static route is disabled
+
+# Pre-register mimetypes (Windows registry may lack .png etc. mappings, defensive supplement)
 mimetypes.add_type("image/png", ".png")
 mimetypes.add_type("image/jpeg", ".jpg")
 mimetypes.add_type("image/jpeg", ".jpeg")
@@ -55,14 +89,14 @@ mimetypes.add_type("image/webp", ".webp")
 
 
 # ============================================================
-# CORS（§七：动态匹配 Origin，禁止 *）
+# CORS (§7: dynamic Origin matching, * is forbidden)
 # ============================================================
 
-# HTTP CORS 规范不支持 http://localhost:* 通配端口（非法格式），
-# 必须动态读取 Origin header 并原样回显（仅限 localhost）
+# The HTTP CORS spec does not support http://localhost:* wildcard ports (invalid format),
+# so the Origin header must be read dynamically and echoed back as-is (localhost only)
 _LOCALHOST_ORIGIN_RE = re.compile(r"^http://localhost(:\d+)?$")
 
-# provider → API key 环境变量映射（与 llm_engine.PROVIDER_ENV_KEYS 一致）
+# provider → API key env var mapping (consistent with llm_engine.PROVIDER_ENV_KEYS)
 _PROVIDER_ENV_KEYS = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
@@ -72,27 +106,28 @@ _PROVIDER_ENV_KEYS = {
 
 @app.after_request
 def add_cors_headers(response):
-    """动态 CORS：仅允许 http://localhost 或 http://localhost:任意端口。
+    """Dynamic CORS: only allow http://localhost or http://localhost:<any port>.
 
-    - Origin 不匹配（含缺失）→ 不添加 CORS 头（同源请求无需 CORS）
-    - 禁止 Access-Control-Allow-Origin: *
-    - 生成接口需要 POST，方法列表统一 GET, POST, OPTIONS
+    - Origin mismatch (including missing) → no CORS headers added (same-origin requests don't need CORS)
+    - Access-Control-Allow-Origin: * is forbidden
+    - Generation endpoints need POST; notes editing needs PATCH, so the method
+      list is unified as GET, POST, DELETE, PATCH, OPTIONS
     """
     origin = request.headers.get("Origin", "")
     if _LOCALHOST_ORIGIN_RE.match(origin):
         response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, PATCH, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
     return response
 
 
 # ============================================================
-# 路由（§七）
+# Routes (§7)
 # ============================================================
 
 @app.route("/")
 def serve_index():
-    """GET / → index.html（不存在时返回 503 JSON，禁止 HTML 错误页）。"""
+    """GET / → index.html (returns 503 JSON if missing; HTML error pages are forbidden)."""
     if not INDEX_HTML.exists():
         return jsonify({"error": "index.html not found"}), 503
     return send_from_directory(PROJECT_ROOT, "index.html")
@@ -100,7 +135,7 @@ def serve_index():
 
 @app.route("/static/<path:filename>")
 def serve_static(filename):
-    """GET /static/<path> → static/ 目录文件（send_from_directory 自带防穿越）。"""
+    """GET /static/<path> → files in the static/ directory (send_from_directory has built-in traversal protection)."""
     if not STATIC_DIR.exists():
         return jsonify({"error": "static directory not found"}), 503
     return send_from_directory(STATIC_DIR, filename)
@@ -108,8 +143,9 @@ def serve_static(filename):
 
 @app.route("/api/data")
 def serve_data():
-    """GET /api/data → output/data.json（不存在时 data_ready=false 同款 JSON 错误）。"""
-    data_path = OUTPUT_DIR / "data.json"
+    """GET /api/data[?subject=] → library/<subject>/output/data.json."""
+    subject = _current_subject()
+    data_path = _subject_output(subject) / "data.json"
     if not data_path.exists():
         return jsonify({"error": "data.json not found; run python main.py first"}), 404
     try:
@@ -124,8 +160,9 @@ def serve_data():
 
 @app.route("/api/search")
 def serve_search():
-    """GET /api/search → output/search_index.json（不存在时 404 JSON）。"""
-    index_path = OUTPUT_DIR / "search_index.json"
+    """GET /api/search[?subject=] → library/<subject>/output/search_index.json."""
+    subject = _current_subject()
+    index_path = _subject_output(subject) / "search_index.json"
     if not index_path.exists():
         return jsonify({"error": "search_index.json not found; search disabled"}), 404
     try:
@@ -138,28 +175,67 @@ def serve_search():
         return jsonify({"error": f"failed to read search_index.json: {e}"}), 500
 
 
+@app.route("/api/library")
+def serve_library():
+    """GET /api/library → list of all subjects (library bookshelf).
+
+    Returns {subjects: [{name, title, data_ready, total_sections}]}:
+    - Scans valid subject directories under library/
+    - title comes from the subject's data.json (empty string if not generated)
+    - Deterministic ordering (by subject name)
+    """
+    subjects: list[dict] = []
+    if LIBRARY_ROOT.exists():
+        for entry in sorted(LIBRARY_ROOT.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir() or not _valid_subject(entry.name):
+                continue
+            data_path = entry / "output" / "data.json"
+            title = ""
+            data_ready = data_path.exists()
+            total_sections = 0
+            if data_ready:
+                try:
+                    with open(data_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    title = str(data.get("title", ""))
+                    total_sections = int(data.get("total_sections", 0))
+                except (json.JSONDecodeError, OSError, ValueError, TypeError):
+                    data_ready = False
+            subjects.append(
+                {
+                    "name": entry.name,
+                    "title": title,
+                    "data_ready": data_ready,
+                    "total_sections": total_sections,
+                }
+            )
+    return jsonify({"subjects": subjects})
+
+
 @app.route("/api/images/<path:filename>")
 def serve_image(filename):
-    """GET /api/images/<filename> → output/images/ 中的图片。
+    """GET /api/images/<filename>?subject= → images in library/<subject>/output/images/.
 
-    安全规范（§七）：
-    1. 路径穿越防御：resolve 后必须仍在 images_root 内，否则 403 JSON
-    2. 文件不存在 → 404 JSON（禁止 Flask 默认 HTML 错误页）
-    3. 正确 Content-Type（mimetypes 猜测，未知类型回退 application/octet-stream）
+    Security rules (§7):
+    1. Path traversal defense: after resolve, the path must still be inside images_root, otherwise 403 JSON
+    2. File missing → 404 JSON (Flask default HTML error pages are forbidden)
+    3. Correct Content-Type (guessed by mimetypes, unknown types fall back to application/octet-stream)
     """
-    # 路径穿越防御（规范化后前缀校验；Path.resolve 处理 ../、绝对路径注入等）
+    subject = _current_subject()
+    images_root = (_subject_output(subject) / "images").resolve()
+    # Path traversal defense (prefix check after normalization; Path.resolve handles ../, absolute path injection, etc.)
     try:
-        requested = (IMAGES_ROOT / filename).resolve()
+        requested = (images_root / filename).resolve()
     except (OSError, ValueError):
         return jsonify({"error": "forbidden"}), 403
-    if not str(requested).startswith(str(IMAGES_ROOT)):
+    if not str(requested).startswith(str(images_root)):
         return jsonify({"error": "forbidden"}), 403
     if not requested.exists():
         return jsonify({"error": "image not found"}), 404
     if not requested.is_file():
         return jsonify({"error": "image not found"}), 404
 
-    # 正确 Content-Type（guess_type 依据扩展名；未知类型用通用二进制流）
+    # Correct Content-Type (guess_type by extension; unknown types use a generic binary stream)
     mime_type, _ = mimetypes.guess_type(requested.name)
     if mime_type is None:
         mime_type = "application/octet-stream"
@@ -173,17 +249,11 @@ def serve_image(filename):
 
 @app.route("/api/status")
 def serve_status():
-    """GET /api/status → 系统状态 JSON（§七 返回格式）。
-
-    {
-      "data_ready": bool,      # data.json 是否存在
-      "search_ready": bool,    # search_index.json 是否存在
-      "total_sections": int,   # data.json 中 section 数（不可用时 0）
-      "generated_at": str      # data.json 生成时间（不可用时空字符串）
-    }
-    """
-    data_path = OUTPUT_DIR / "data.json"
-    search_path = OUTPUT_DIR / "search_index.json"
+    """GET /api/status[?subject=] → system status JSON (§7 return format + subject name)."""
+    subject = _current_subject()
+    output_dir = _subject_output(subject)
+    data_path = output_dir / "data.json"
+    search_path = output_dir / "search_index.json"
 
     data_ready = data_path.exists()
     search_ready = search_path.exists()
@@ -191,17 +261,18 @@ def serve_status():
     total_sections = 0
     generated_at = ""
     if data_ready:
-        # 防御性读取：data.json 损坏不 crash status 接口
+        # Defensive read: a corrupted data.json must not crash the status endpoint
         try:
             with open(data_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             total_sections = int(data.get("total_sections", 0))
             generated_at = str(data.get("generated_at", ""))
         except (json.JSONDecodeError, OSError, ValueError, TypeError):
-            data_ready = False  # 损坏的 data.json 视为不可用
+            data_ready = False  # a corrupted data.json is treated as unavailable
 
     return jsonify(
         {
+            "subject": subject,
             "data_ready": data_ready,
             "search_ready": search_ready,
             "total_sections": total_sections,
@@ -211,58 +282,57 @@ def serve_status():
 
 
 # ============================================================
-# Web 生成流水线（上传 → 配置 → 触发 main.py → 轮询进度）
+# Web generation pipeline (upload → configure → trigger main.py → poll progress)
 # ============================================================
 
-# 上传允许的扩展名（与 main.py 一致：仅 .pdf / .pptx）
+# Allowed upload extensions (consistent with main.py: only .pdf / .pptx)
 ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".pptx"}
-# 上传文件大小上限（32 MB，超出返回 413）
+# Upload size limit (32 MB; 413 when exceeded)
 MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 
-# 全局生成任务状态（单任务：同一时刻只允许一个 pipeline 运行）
+# Global generation task state (single task: only one pipeline may run at a time)
 _pipeline_state = {
-    "running": False,     # pipeline 进程是否在运行
-    "started_at": "",     # 启动时间（ISO 字符串）
-    "finished_at": "",    # 结束时间
-    "exit_code": None,    # 进程退出码（运行中为 None）
-    "provider": "",       # 本次使用的 provider
-    "model": "",          # 本次使用的 model
-    "log_tail": [],       # 最近若干行 stdout/stderr（环形缓冲）
+    "running": False,     # whether the pipeline process is running
+    "started_at": "",     # start time (ISO string)
+    "finished_at": "",    # end time
+    "exit_code": None,    # process exit code (None while running)
+    "provider": "",       # provider used for this run
+    "model": "",          # model used for this run
+    "subject": "",        # subject for this run (--subject)
+    "log_tail": [],       # recent stdout/stderr lines (ring buffer)
 }
-_pipeline_log_lines: list[str] = []   # 全量输出行（每次启动前清空）
-_LOG_TAIL_SIZE = 50                   # log_tail 保留的最大行数
+_pipeline_log_lines: list[str] = []   # full output lines (cleared before each start)
+_LOG_TAIL_SIZE = 50                   # max number of lines kept in log_tail
 
 
 def _append_pipeline_log(line: str) -> None:
-    """追加一行 pipeline 输出到全局缓冲，并滚动维护 log_tail 环形窗口。"""
+    """Append one line of pipeline output to the global buffer and maintain the log_tail ring window."""
     _pipeline_log_lines.append(line)
     tail = _pipeline_log_lines[-_LOG_TAIL_SIZE:]
     _pipeline_state["log_tail"] = tail
 
 
-def _run_pipeline_async(env_overrides: dict[str, str]) -> None:
-    """在后台线程启动 `python main.py` 子进程并等待其退出。
+def _run_pipeline_async(env_overrides: dict[str, str], subject: str) -> None:
+    """Start the `python main.py --subject <subject>` subprocess in a background thread and wait for it to exit.
 
-    - 子进程工作目录 = PROJECT_ROOT（main.py 内部全部使用基于
-      __file__ 的绝对路径，与工作目录无关，此处仅为稳妥）
-    - env_overrides 注入到子进程环境（LLM_PROVIDER / API key 等）
-    - 结束后更新 _pipeline_state（exit_code / finished_at），
-      供 /api/generate/status 轮询
-    - 线程内所有异常均被捕获：任何失败都不允许 crash server
+    - Subprocess cwd = PROJECT_ROOT (main.py internally uses absolute paths
+      based on __file__ and is independent of cwd; this is just for safety)
+    - env_overrides are injected into the subprocess environment (LLM_PROVIDER / API key etc.)
+    - On completion, _pipeline_state is updated (exit_code / finished_at)
+      for /api/generate/status polling
+    - All exceptions in the thread are caught: no failure may crash the server
     """
-    import threading
-
     proc_env = os.environ.copy()
-    # Windows 下子进程 stdout 管道默认使用区域编码（cp1252），
-    # main.py 的中文 print 会抛 UnicodeEncodeError 直接 crash；
-    # 强制 UTF-8 输出（服务端读取流已按 utf-8 decode）
+    # On Windows, the subprocess stdout pipe defaults to the locale encoding (cp1252),
+    # and main.py's Chinese prints would raise UnicodeEncodeError and crash;
+    # force UTF-8 output (the server-side read stream already decodes as utf-8)
     proc_env["PYTHONIOENCODING"] = "utf-8"
     proc_env.update(env_overrides)
 
     def _worker() -> None:
         try:
             proc = subprocess.Popen(
-                [sys.executable, str(PROJECT_ROOT / "main.py")],
+                [sys.executable, str(PROJECT_ROOT / "main.py"), "--subject", subject],
                 cwd=str(PROJECT_ROOT),
                 env=proc_env,
                 stdout=subprocess.PIPE,
@@ -276,10 +346,10 @@ def _run_pipeline_async(env_overrides: dict[str, str]) -> None:
                 _append_pipeline_log(line.rstrip("\n"))
             exit_code = proc.wait()
             _pipeline_state["exit_code"] = exit_code
-            _append_pipeline_log(f"[pipeline] 进程退出，exit_code={exit_code}")
-        except Exception as exc:  # noqa: BLE001 — 后台线程兜底，禁止 crash server
+            _append_pipeline_log(f"[pipeline] process exited, exit_code={exit_code}")
+        except Exception as exc:  # noqa: BLE001 — last-resort catch in background thread; never crash the server
             _pipeline_state["exit_code"] = -1
-            _append_pipeline_log(f"[server] 启动/运行 pipeline 失败: {exc}")
+            _append_pipeline_log(f"[server] failed to start/run pipeline: {exc}")
         finally:
             _pipeline_state["running"] = False
             _pipeline_state["finished_at"] = _utc_now_iso()
@@ -289,34 +359,51 @@ def _run_pipeline_async(env_overrides: dict[str, str]) -> None:
     _pipeline_state["exit_code"] = None
     _pipeline_state["log_tail"] = []
     _pipeline_log_lines.clear()
-    import threading
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
 def _utc_now_iso() -> str:
-    """当前 UTC 时间的 ISO 字符串（status 展示用）。"""
+    """ISO string of the current UTC time (for status display)."""
     from datetime import datetime, timezone
 
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# 已保存的 LLM 配置（保存后 provider/model 供前端回显；
-# API key 绝不回传前端）
+# Saved LLM config (provider/model echoed back to the frontend after saving;
+# the API key is never sent back to the frontend)
+# Pre-filled from .env at startup (.env is the authoritative config source,
+# so /api/config immediately echoes the existing config and users don't re-enter it every time)
 _saved_config: dict[str, str] = {}
+
+
+def _bootstrap_saved_config_from_env() -> None:
+    """Pre-fill _saved_config from the process environment (.env already loaded) at server startup.
+
+    Only provider/model are echoed; the API key does not enter _saved_config
+    (main.py reads it from the environment itself at generate time; this only affects echo).
+    """
+    provider = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if provider in _PROVIDER_ENV_KEYS:
+        _saved_config["provider"] = provider
+        model = os.getenv("LLM_MODEL_NAME", "").strip()
+        _saved_config["model"] = model
+
+
+_bootstrap_saved_config_from_env()
 
 
 @app.route("/api/config", methods=["GET"])
 def get_config():
-    """GET /api/config → 已保存的 LLM 配置（不含 API key 值）。
+    """GET /api/config → saved LLM config (without the API key value).
 
-    返回 {provider, model, has_key}：
-    - provider/model：上次保存值（未保存时空字符串）
-    - has_key：对应 provider 的 API key 是否已保存（仅布尔，禁止回传 key）
+    Returns {provider, model, has_key}:
+    - provider/model: last saved values (empty strings if never saved)
+    - has_key: whether an API key is saved for the provider (boolean only; the key itself is never sent back)
     """
     provider = _saved_config.get("provider", "")
     has_key = bool(_saved_config.get("api_key"))
-    # 进程环境变量中已存在 key 时也视为已配置（命令行 .env 场景）
+    # A key already present in the process environment also counts as configured (command-line .env scenario)
     if not has_key and provider:
         env_key = _PROVIDER_ENV_KEYS.get(provider)
         has_key = bool(env_key and os.getenv(env_key))
@@ -331,13 +418,13 @@ def get_config():
 
 @app.route("/api/config", methods=["POST"])
 def save_config():
-    """POST /api/config → 保存 LLM 配置（provider/model/api_key）。
+    """POST /api/config → save LLM config (provider/model/api_key).
 
-    Body（JSON）：{provider, model?, api_key?}
-    - provider 必须是 openai/anthropic/gemini 之一，否则 400
-    - model 可选（空 → 使用 provider 默认模型）
-    - api_key 可选（空 → 不修改已保存的 key）
-    - key 只保存在 server 进程内存中（_saved_config），不写盘、不回传
+    Body (JSON): {provider, model?, api_key?}
+    - provider must be one of openai/anthropic/gemini, otherwise 400
+    - model optional (empty → use the provider's default model)
+    - api_key optional (empty → keep the previously saved key)
+    - the key is only stored in the server process memory (_saved_config); never written to disk or sent back
     """
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
@@ -363,14 +450,15 @@ def save_config():
 
 @app.route("/api/upload", methods=["POST"])
 def upload_file():
-    """POST /api/upload → 上传 PDF/PPTX 到 input/。
+    """POST /api/upload → upload a PDF/PPTX to library/<subject>/input/.
 
-    multipart/form-data，字段名 file。
-    校验：
-    - 扩展名 .pdf/.pptx（不信任 Content-Type），否则 400
-    - 大小 ≤ 32 MB，否则 413
-    - 文件名清洗：仅保留安全字符，禁止路径分隔符注入（路径穿越防御）
-    写入方式：input/<safe_name>（覆盖同名文件）。
+    multipart/form-data with field name "file" + optional subject (form or query).
+    Validation:
+    - Extension .pdf/.pptx (Content-Type is not trusted), otherwise 400
+    - Size ≤ 32 MB, otherwise 413
+    - Filename sanitization: keep only safe characters; path separator injection is forbidden (traversal defense)
+    - Subject name validity check (default "default")
+    Written as: library/<subject>/input/<safe_name> (overwrites same-name files).
     """
     if "file" not in request.files:
         return jsonify({"error": "no file field in form data"}), 400
@@ -378,7 +466,13 @@ def upload_file():
     if not upload.filename:
         return jsonify({"error": "empty filename"}), 400
 
-    # 文件名清洗：剥离路径部分，白名单字符之外替换为 _
+    subject = (request.form.get("subject") or request.args.get("subject") or "").strip()
+    if not subject:
+        subject = DEFAULT_SUBJECT
+    if not _valid_subject(subject):
+        return jsonify({"error": f"invalid subject name: {subject!r}"}), 400
+
+    # Filename sanitization: strip path parts, replace anything outside the whitelist with _
     raw_name = upload.filename
     base_name = raw_name.replace("\\", "/").rsplit("/", 1)[-1]
     safe_name = re.sub(r"[^A-Za-z0-9._\-一-鿿]", "_", base_name)
@@ -389,7 +483,7 @@ def upload_file():
     if suffix not in ALLOWED_UPLOAD_EXTENSIONS:
         return jsonify({"error": "only .pdf / .pptx files are allowed"}), 400
 
-    # 读入内存做大小校验（上限 32 MB，可安全整体读入）
+    # Read into memory for the size check (32 MB cap; safe to read fully)
     data = upload.read(MAX_UPLOAD_BYTES + 1)
     if len(data) > MAX_UPLOAD_BYTES:
         return jsonify({"error": "file too large (max 32 MB)"}), 413
@@ -397,28 +491,37 @@ def upload_file():
         return jsonify({"error": "empty file"}), 400
 
     try:
-        INPUT_DIR.mkdir(parents=True, exist_ok=True)
-        (INPUT_DIR / safe_name).write_bytes(data)
+        input_dir = LIBRARY_ROOT / subject / "input"
+        input_dir.mkdir(parents=True, exist_ok=True)
+        (input_dir / safe_name).write_bytes(data)
     except OSError as e:
         return jsonify({"error": f"failed to save file: {e}"}), 500
 
-    return jsonify({"saved": True, "filename": safe_name, "size": len(data)})
+    return jsonify(
+        {"saved": True, "filename": safe_name, "size": len(data), "subject": subject}
+    )
 
 
 @app.route("/api/generate", methods=["POST"])
 def start_generation():
-    """POST /api/generate → 启动 pipeline（python main.py）。
+    """POST /api/generate → start the pipeline (python main.py --subject <s>).
 
-    Body 可选 JSON：{provider?, model?, api_key?}
-    - 提供时先走与 /api/config 相同的校验与保存逻辑
-    - key/pipeline 二选一缺失 → 400（provider 已保存或 .env 已提供可免传）
-    - 已有 pipeline 在跑 → 409
-    - 正常启动 → 202 {started: true, provider, model}
+    Optional JSON body: {subject?, provider?, model?, api_key?}
+    - When provided, runs the same validation and save logic as /api/config first
+    - Missing key or provider → 400 (can be omitted if the provider is already saved or provided via .env)
+    - A pipeline is already running → 409
+    - Started successfully → 202 {started: true, provider, model, subject}
 
-    子进程环境注入：provider/model 对应变量 + API key 环境变量。
+    Subprocess environment injection: provider/model variables + the API key env var.
     """
     payload = request.get_json(silent=True)
+    subject = DEFAULT_SUBJECT
     if isinstance(payload, dict):
+        raw_subject = str(payload.get("subject", "")).strip()
+        if raw_subject:
+            if not _valid_subject(raw_subject):
+                return jsonify({"error": f"invalid subject name: {raw_subject!r}"}), 400
+            subject = raw_subject
         provider = str(payload.get("provider", "")).strip().lower()
         if provider and provider not in _PROVIDER_ENV_KEYS:
             return jsonify({"error": "invalid provider"}), 400
@@ -430,14 +533,19 @@ def start_generation():
             _saved_config["model"] = model
         if api_key:
             _saved_config["api_key"] = api_key
+    else:
+        provider = ""
+        model = ""
+        api_key = ""
 
-    # 聚合最终配置：请求体 > 已保存 > 进程环境（.env）
+    # Aggregate final config: request body > saved config > process environment (.env)
     provider = (
-        _saved_config.get("provider")
+        provider
+        or _saved_config.get("provider")
         or os.getenv("LLM_PROVIDER", "")
     ).strip().lower()
-    model = _saved_config.get("model") or os.getenv("LLM_MODEL_NAME", "") or ""
-    api_key = (
+    model = model or _saved_config.get("model") or os.getenv("LLM_MODEL_NAME", "") or ""
+    api_key = api_key or (
         _saved_config.get("api_key")
         or os.getenv(_PROVIDER_ENV_KEYS.get(provider, ""), "")
         if provider
@@ -448,14 +556,14 @@ def start_generation():
 
     if not provider or provider not in _PROVIDER_ENV_KEYS:
         return jsonify(
-            {"error": "LLM provider 未配置（请在表单中选择 openai/anthropic/gemini）"}
+            {"error": "LLM provider not configured (select openai/anthropic/gemini in the form)"}
         ), 400
     if not api_key:
-        return jsonify({"error": "API key 未配置（请在表单中填写）"}), 400
+        return jsonify({"error": "API key not configured (fill it in the form)"}), 400
     if _pipeline_state["running"]:
-        return jsonify({"error": "pipeline 正在运行中，请等待完成"}), 409
+        return jsonify({"error": "pipeline is running; please wait for it to finish"}), 409
 
-    # 注入子进程环境（LLM_PROVIDER / LLM_MODEL_NAME / 对应 key 环境变量）
+    # Inject into the subprocess environment (LLM_PROVIDER / LLM_MODEL_NAME / the provider's key env var)
     env_overrides = {"LLM_PROVIDER": provider}
     if model:
         env_overrides["LLM_MODEL_NAME"] = model
@@ -463,15 +571,19 @@ def start_generation():
 
     _pipeline_state["provider"] = provider
     _pipeline_state["model"] = model
-    _run_pipeline_async(env_overrides)
-    return jsonify({"started": True, "provider": provider, "model": model}), 202
+    _pipeline_state["subject"] = subject
+    _run_pipeline_async(env_overrides, subject)
+    return jsonify(
+        {"started": True, "provider": provider, "model": model, "subject": subject}
+    ), 202
 
 
 @app.route("/api/generate/status")
 def generate_status():
-    """GET /api/generate/status → 当前 pipeline 任务状态（前端轮询）。"""
-    # pipeline 结束且成功（exit 0）→ 附加 data_ready 状态供前端自动刷新
-    data_path = OUTPUT_DIR / "data.json"
+    """GET /api/generate/status → current pipeline task status (polled by the frontend)."""
+    subject = _current_subject()
+    # When the pipeline finished successfully (exit 0) → attach data_ready so the frontend can auto-refresh
+    data_path = _subject_output(subject) / "data.json"
     return jsonify(
         {
             "running": _pipeline_state["running"],
@@ -480,37 +592,680 @@ def generate_status():
             "exit_code": _pipeline_state["exit_code"],
             "provider": _pipeline_state["provider"],
             "model": _pipeline_state["model"],
+            "subject": _pipeline_state.get("subject", ""),
             "log_tail": _pipeline_state["log_tail"],
             "data_ready": data_path.exists(),
         }
     )
 
 
-# OPTIONS 预检（带 body 的 POST 需要显式响应预检请求）
+# ============================================================
+# Code sandbox execution (run code blocks from notes + multi-language playground)
+# ============================================================
+
+# Sandbox limits (educational use: common learning libraries like numpy/pandas are allowed; resources are hard-limited)
+RUN_CODE_TIMEOUT_SECONDS = 15          # per-execution timeout (seconds; Java/R start slowly)
+RUN_CODE_MAX_SOURCE_BYTES = 64 * 1024  # source size limit (64 KB)
+RUN_CODE_MAX_OUTPUT_CHARS = 20_000     # combined stdout+stderr output limit
+
+
+def _run_process(cmd: list[str], cwd: str) -> dict:
+    """subprocess execution wrapper: kill on timeout + output truncation + a unified result shape."""
+    # matplotlib headless: the run sandbox has no GUI, and on some installs the
+    # default backend tries to open a window / Tk and crashes with TclError.
+    # Agg renders to memory (figure saving still works; plt.show() is a no-op).
+    env = dict(os.environ)
+    env.setdefault("MPLBACKEND", "Agg")
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=RUN_CODE_TIMEOUT_SECONDS,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout or "",
+            "stderr": proc.stderr or "",
+            "timed_out": False,
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "exit_code": None,
+            "stdout": "",
+            "stderr": f"[sandbox] execution timed out (>{RUN_CODE_TIMEOUT_SECONDS}s), terminated. Check for infinite loops.",
+            "timed_out": True,
+        }
+
+
+def _sandbox_result_to_response(result: dict) -> tuple:
+    """Convert a sandbox result → (jsonify response, status). Truncates output when over the limit."""
+    stdout, stderr = result["stdout"], result["stderr"]
+    if len(stdout) + len(stderr) > RUN_CODE_MAX_OUTPUT_CHARS:
+        stdout = stdout[: RUN_CODE_MAX_OUTPUT_CHARS // 2] + "\n…[output truncated]"
+        stderr = stderr[: RUN_CODE_MAX_OUTPUT_CHARS // 2] + "\n…[output truncated]"
+    return (
+        jsonify(
+            {
+                "ok": result["ok"],
+                "exit_code": result["exit_code"],
+                "stdout": stdout,
+                "stderr": stderr,
+                "timed_out": result["timed_out"],
+                # Inline plot images (base64 data URLs); present only when the
+                # language hook captured PNGs (python matplotlib / R graphics)
+                "images": result.get("images") or [],
+            }
+        ),
+        200,
+    )
+
+
+# ── Multi-language runner registry ─────────────────────────────────────
+# Adding a language = add one registry entry; no changes to /api/run's core logic (no hardcoding).
+#
+# Entry fields:
+#   aliases     : language identifiers (matched against the frontend's language field, all lowercase)
+#   filename    : source file name inside the sandbox
+#   build_cmd   : (script_path) → command-line list; None = no server-side runner
+#                 (e.g. js / html run locally in the browser)
+#   detect      : returns the executable path or None (runtime detection: shutil.which)
+#   client_side : True = executed by the frontend browser (server refuses and tells the frontend to run locally)
+from shutil import which as _shutil_which
+
+LANGUAGE_RUNNERS = {
+    "python": {
+        "aliases": ["python", "python3", "py"],
+        "filename": "snippet.py",
+        # -E (ignore PYTHON* env vars) instead of -I: -I implies -s, which
+        # drops the user site-packages — that is where the common data-science
+        # libraries (numpy/pandas/matplotlib…) live on a Microsoft Store
+        # Python, and student code legitimately imports them. The sandbox cwd
+        # is a fresh temp dir containing only our snippet file, so -I's
+        # script-directory isolation adds nothing here.
+        "build_cmd": lambda sp: [sys.executable, "-E", str(sp)],
+        "detect": lambda: sys.executable,
+        "client_side": False,
+    },
+    "java": {
+        "aliases": ["java"],
+        "filename": "Main.java",
+        # Java single-file execution (supported by java 11+; no manual javac needed)
+        "build_cmd": lambda sp: ["java", str(sp)],
+        "detect": lambda: _shutil_which("java"),
+        "client_side": False,
+    },
+    "javascript": {
+        "aliases": ["javascript", "js", "node"],
+        "filename": "snippet.js",
+        "build_cmd": None,  # node is optional on the server side; the MVP runs it in the browser
+        "detect": lambda: _shutil_which("node"),
+        "client_side": True,
+    },
+    "html": {
+        "aliases": ["html", "htm"],
+        "filename": "snippet.html",
+        "build_cmd": None,  # browser iframe preview
+        "detect": lambda: "browser",
+        "client_side": True,
+    },
+    "r": {
+        "aliases": ["r", "rscript"],
+        "filename": "snippet.R",
+        "build_cmd": lambda sp: ["Rscript", str(sp)],
+        "detect": lambda: _shutil_which("Rscript"),
+        "client_side": False,
+    },
+    "php": {
+        "aliases": ["php"],
+        "filename": "snippet.php",
+        "build_cmd": lambda sp: ["php", str(sp)],
+        "detect": lambda: _shutil_which("php"),
+        "client_side": False,
+    },
+}
+
+
+def _lookup_runner(language: str) -> tuple[str | None, dict | None]:
+    """Language name → (registry key, runner config). Unknown language → (None, None)."""
+    lang = (language or "").strip().lower()
+    if not lang:
+        lang = "python"
+    for key, cfg in LANGUAGE_RUNNERS.items():
+        if lang in cfg["aliases"] or lang == key:
+            return key, cfg
+    return None, None
+
+
+@app.route("/api/notes", methods=["DELETE"])
+def delete_notes():
+    """DELETE /api/notes?subject= → delete the subject's generated notes (output/).
+
+    Removes library/<subject>/output/ entirely (data.json, search index, cache,
+    checkpoints, extracted images, logs). The input/ directory (uploaded PDF/PPTX
+    sources) is kept — regeneration picks up the same files via files_state.json.
+    The frontend reloads into the data-not-ready branch afterwards.
+
+    Safety:
+    - subject validated via _valid_subject (path traversal defense)
+    - a running pipeline for the same subject → 409 (refuse to delete mid-run)
+    - missing output/ → still 200 (idempotent delete)
+    """
+    subject = _current_subject()
+    if _pipeline_state["running"] and _pipeline_state.get("subject") == subject:
+        return jsonify({"error": "pipeline is running for this subject; wait for it to finish"}), 409
+    output_dir = _subject_output(subject)
+    if output_dir.exists():
+        try:
+            shutil.rmtree(output_dir)
+        except OSError as e:
+            return jsonify({"error": f"failed to delete output directory: {e}"}), 500
+    return jsonify({"deleted": True, "subject": subject})
+
+
+@app.route("/api/notes", methods=["OPTIONS"])
+def _notes_preflight():
+    return ("", 204)
+
+
+# Editable section fields (whitelist: only these may be PATCHed; structural
+# fields like section_index / page_range / source_chunks stay server-owned)
+_EDITABLE_SECTION_FIELDS = (
+    "summary",
+    "bullets",
+    "examples",
+    "formulas",
+    "code_blocks",
+    "images",
+    "raw_heading",
+)
+
+# Sections[].images entries: only description may be edited (path is
+# server-managed; the frontend never rewrites image file locations)
+_EDITABLE_IMAGE_FIELDS = ("description",)
+
+
+@app.route("/api/notes", methods=["PATCH"])
+def edit_notes():
+    """PATCH /api/notes?subject= → edit fields of one section of data.json.
+
+    Body JSON: {section_index: int, changes: {field: value, ...}}
+    - section_index must reference an existing section (0-based)
+    - changes is a whitelist-restricted partial update (only the content
+      fields in _EDITABLE_SECTION_FIELDS); unknown keys → 400
+    - the merged section must still pass SectionSchema validation
+      (size limits, formula delimiters, page_range shape etc.)
+    - data.json is rewritten atomically (tmp + os.replace) and the inverted
+      search index is rebuilt from the updated data (a heading/summary edit
+      must be searchable immediately)
+    - a pipeline run for the same subject → 409 (refuse concurrent writes)
+
+    images editing is limited to the description text: PATCHing an image's
+    path would break the /api/images/ link, so it is rejected (400).
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "JSON body required"}), 400
+
+    subject = _current_subject()
+    if _pipeline_state["running"] and _pipeline_state.get("subject") == subject:
+        return jsonify({"error": "pipeline is running for this subject; wait for it to finish"}), 409
+
+    # ── Locate + load the current data.json ──
+    data_path = _subject_output(subject) / "data.json"
+    if not data_path.exists():
+        return jsonify({"error": "data.json not found; run python main.py first"}), 404
+    try:
+        with open(data_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        return jsonify({"error": f"failed to read data.json: {e}"}), 500
+
+    raw_index = payload.get("section_index")
+    sections = data.get("sections")
+    if not isinstance(sections, list):
+        return jsonify({"error": "data.json has no sections array"}), 400
+    if not isinstance(raw_index, int) or isinstance(raw_index, bool) or not (0 <= raw_index < len(sections)):
+        return jsonify({"error": f"section_index must be an integer in [0, {len(sections) - 1}]"}), 400
+    section = sections[raw_index]
+
+    changes = payload.get("changes")
+    if not isinstance(changes, dict) or not changes:
+        return jsonify({"error": "changes must be a non-empty object"}), 400
+
+    # ── Whitelist check (structural fields are server-owned; images.path too) ──
+    unknown = [k for k in changes if k not in _EDITABLE_SECTION_FIELDS]
+    if unknown:
+        return jsonify(
+            {
+                "error": f"non-editable field(s): {', '.join(sorted(unknown))}",
+                "editable": list(_EDITABLE_SECTION_FIELDS),
+            }
+        ), 400
+    if "images" in changes and isinstance(changes["images"], list):
+        for img in changes["images"]:
+            if isinstance(img, dict):
+                bad_img_keys = [k for k in img if k not in _EDITABLE_IMAGE_FIELDS]
+                if bad_img_keys:
+                    return jsonify(
+                        {"error": f"image entries only allow editing: {', '.join(_EDITABLE_IMAGE_FIELDS)}"}
+                    ), 400
+
+    # ── Merge + validate the updated section through the schema ──
+    # (shallow copy; the field values themselves come from the request)
+    merged = dict(section)
+    merged.update(changes)
+    from schemas import SectionSchema  # local import: keeps startup lightweight
+
+    try:
+        SectionSchema.model_validate(merged)
+    except Exception as e:  # noqa: BLE001 — validation error detail goes to the client
+        return jsonify({"error": f"validation failed: {e}"}), 400
+
+    # ── Commit: write data.json atomically + rebuild the search index ──
+    section.update(changes)
+    from merger import build_search_index_from_data
+
+    try:
+        _write_json_atomic(data_path, data)
+        search_path = _subject_output(subject) / "search_index.json"
+        _write_json_atomic(search_path, build_search_index_from_data(data))
+        # Persist the edit into the overlay so a pipeline re-run re-applies it
+        # (regeneration rebuilds data.json from scratch; without the overlay
+        # every manual edit would be silently lost). See apply_user_edits().
+        try:
+            _record_user_edit(subject, raw_index, section, changes)
+        except OSError as e:
+            # Overlay failure is non-fatal: data.json is already saved; the
+            # edit just won't survive a regeneration
+            return jsonify(
+                {
+                    "saved": True,
+                    "subject": subject,
+                    "section_index": raw_index,
+                    "overlay_warning": f"edit saved but not persisted for regeneration: {e}",
+                }
+            )
+    except OSError as e:
+        return jsonify({"error": f"failed to write files: {e}"}), 500
+
+    return jsonify({"saved": True, "subject": subject, "section_index": raw_index})
+
+
+def _edits_path(subject: str) -> Path:
+    """The per-subject user-edit overlay file (library/<subject>/output/edits.json)."""
+    return _subject_output(subject) / "edits.json"
+
+
+def _record_user_edit(subject: str, section_index: int, section: dict, changes: dict) -> None:
+    """Append/update one section's edits in the overlay file (edits.json).
+
+    Layout: {"version": 1, "edits": {"<section_index>": {
+        "raw_heading": <heading BEFORE the edit>,   ← matching anchor
+        "fields": {field: value, ...}               ← the edited values
+    }}}
+
+    The pre-edit raw_heading is stored as an anchor: after a regeneration the
+    section_index may drift (new sections inserted), so apply_user_edits()
+    falls back to matching by heading when the index no longer lines up.
+    """
+    path = _edits_path(subject)
+    overlay = {"version": 1, "edits": {}}
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and isinstance(loaded.get("edits"), dict):
+                overlay = loaded
+        except (json.JSONDecodeError, OSError):
+            pass  # corrupted overlay → start fresh (the in-file data.json is the truth)
+    key = str(section_index)
+    entry = overlay["edits"].get(key)
+    if not isinstance(entry, dict):
+        entry = {"fields": {}}
+        # Anchor: the heading as it was before this first edit (post-edit
+        # headings are what regeneration would have produced anyway)
+        entry["anchor_heading"] = section.get("raw_heading", "")
+        overlay["edits"][key] = entry
+    entry["fields"].update(changes)
+    _write_json_atomic(path, overlay)
+
+
+def apply_user_edits(output_dir: Path, data: dict, logger=None) -> dict:
+    """Re-apply the user-edit overlay (edits.json) onto freshly generated data.
+
+    Called by main.py after the pipeline writes the new data.json, so manual
+    edits survive regeneration. Matching strategy per edit entry:
+    1. section_index still in range AND (heading matches OR no anchor) → apply directly
+    2. otherwise: find a section whose normalized heading matches the anchor
+       (normalize_text from schemas, the same normalization merger.py uses)
+    3. no match → the section was restructured away; drop the edit, log a
+       warning (never fail the pipeline because of the overlay)
+
+    Returns {applied: n, dropped: m} for logging.
+    """
+    from schemas import normalize_text
+
+    edits_path = output_dir / "edits.json"
+    if not edits_path.exists():
+        return {"applied": 0, "dropped": 0}
+    try:
+        with open(edits_path, "r", encoding="utf-8") as f:
+            overlay = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        if logger:
+            logger.warning(f"edits.json unreadable ({e}); skipping edit re-apply")
+        return {"applied": 0, "dropped": 0}
+    edits = overlay.get("edits") if isinstance(overlay, dict) else None
+    if not isinstance(edits, dict) or not edits:
+        return {"applied": 0, "dropped": 0}
+
+    sections = data.get("sections", [])
+    if not isinstance(sections, list) or not sections:
+        return {"applied": 0, "dropped": len(edits)}
+
+    def warn(msg: str) -> None:
+        if logger:
+            logger.warning(msg)
+
+    # Pre-compute normalized headings for fallback matching
+    normalized_headings = [
+        normalize_text(s.get("raw_heading", "")) if isinstance(s, dict) else ""
+        for s in sections
+    ]
+
+    applied = dropped = 0
+    rekeys = []  # (old_key, new_key, entry, allowed) — applied after the loop
+    for key, entry in edits.items():
+        try:
+            idx = int(key)
+        except (TypeError, ValueError):
+            warn(f"edits.json: bad section key {key!r}; dropping")
+            dropped += 1
+            continue
+        fields = entry.get("fields") if isinstance(entry, dict) else None
+        if not isinstance(fields, dict) or not fields:
+            dropped += 1
+            continue
+        anchor = entry.get("anchor_heading", "")
+        anchor_norm = normalize_text(anchor) if isinstance(anchor, str) else ""
+
+        # Strategy 1: index in range and (anchor matches or missing)
+        target = None
+        if 0 <= idx < len(sections) and isinstance(sections[idx], dict):
+            current_norm = normalized_headings[idx]
+            if not anchor_norm or current_norm == anchor_norm:
+                target = idx
+        # Strategy 2: heading fallback (index drifted or heading mismatch)
+        if target is None and anchor_norm:
+            for si, nh in enumerate(normalized_headings):
+                if nh and nh == anchor_norm:
+                    target = si
+                    break
+        if target is None:
+            warn(
+                f"edits.json: edit for section {idx} (heading {anchor!r}) no longer "
+                f"matches any section; dropped"
+            )
+            dropped += 1
+            continue
+
+        # Only re-apply whitelisted content fields (a future schema change can't
+        # smuggle structural fields back in)
+        allowed = {k: v for k, v in fields.items() if k in _EDITABLE_SECTION_FIELDS}
+        if not allowed:
+            dropped += 1
+            continue
+        sections[target].update(allowed)
+        # Re-key the overlay entry to the new index (keeps a second regen
+        # correct); deferred to after the loop — mutating during iteration
+        # would raise RuntimeError
+        if target != idx:
+            rekeys.append((key, str(target), entry, allowed))
+        applied += 1
+
+    for old_key, new_key, entry, allowed in rekeys:
+        edits.pop(old_key, None)
+        entry["fields"] = allowed
+        edits[new_key] = entry
+
+    if logger and (applied or dropped):
+        logger.info(f"user edits re-applied: {applied} applied, {dropped} dropped")
+    return {"applied": applied, "dropped": dropped}
+
+
+def _write_json_atomic(path: Path, data: dict) -> None:
+    """Atomically write a JSON file (tmp + os.replace; same convention as main.py).
+
+    Keeps a crash mid-write from ever leaving a truncated data.json /
+    search_index.json behind (the read endpoints would otherwise flip into
+    the corrupted-file branch).
+    """
+    tmp_path = path.with_suffix(".tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_path, path)
+
+
+@app.route("/api/run", methods=["POST"])
+def run_code():
+    """POST /api/run → execute a code snippet in the restricted sandbox (educational trial run, multi-language).
+
+    Body JSON: {code: str, language: str}
+    - language is resolved via the LANGUAGE_RUNNERS registry; unknown language → 400
+    - client_side languages (js / html) → 400 with client_side: true attached,
+      the frontend executes them locally in the browser (the sandbox is a browser iframe)
+    - server-side languages: runtime detection (detect); not installed → 400 with
+      runtime_missing attached (the frontend shows "this language's runtime is not installed")
+    - Code is written to a temp directory and run via subprocess: 15s timeout kill + output cap
+
+    Security boundary (honest disclaimer): a local educational sandbox, not a hard-isolated container.
+    Implemented: isolated temp cwd / timeout kill / 64KB source cap / output cap.
+    Suitable for the trusted scenario of "students running example code from notes";
+    not a defense against malicious code (the service only listens on 127.0.0.1,
+    the attack surface is the local user themselves).
+    """
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "JSON body required"}), 400
+    code = payload.get("code")
+    if not isinstance(code, str) or not code.strip():
+        return jsonify({"error": "code field required"}), 400
+    if len(code.encode("utf-8")) > RUN_CODE_MAX_SOURCE_BYTES:
+        return jsonify({"error": "source too large (max 64 KB)"}), 400
+
+    language = str(payload.get("language", "python"))
+    key, runner = _lookup_runner(language)
+    if runner is None:
+        return jsonify(
+            {
+                "error": f"language {language!r} not supported",
+                "supported": [
+                    alias
+                    for cfg in LANGUAGE_RUNNERS.values()
+                    for alias in cfg["aliases"]
+                ],
+            }
+        ), 400
+
+    # Browser-executed languages (js / html): the server refuses and tells the frontend to run locally
+    if runner["client_side"]:
+        return jsonify(
+            {
+                "error": f"{key} runs in the browser (client-side), not in the server sandbox",
+                "client_side": True,
+            }
+        ), 400
+
+    # Server-side runner: runtime detection
+    exe = runner["detect"]()
+    if not exe:
+        return jsonify(
+            {
+                "error": f"{key} runtime not installed on this machine",
+                "runtime_missing": True,
+            }
+        ), 400
+
+    with tempfile.TemporaryDirectory(prefix="notes_run_") as sandbox_dir:
+        script_path = Path(sandbox_dir) / runner["filename"]
+        # Plot support: prepend the language's hook so figure-producing code
+        # saves PNGs into the sandbox cwd; they are collected afterwards and
+        # returned inline (base64 data URLs) — see _collect_sandbox_images.
+        final_code = _prepend_plot_hook(key, code)
+        script_path.write_text(final_code, encoding="utf-8")
+        try:
+            result = _run_process(runner["build_cmd"](script_path), sandbox_dir)
+        except OSError as e:
+            return jsonify({"error": f"failed to start sandbox: {e}"}), 500
+        # Collect generated plots (PNG) as base64 data URLs (python/r hooks)
+        result["images"] = _collect_sandbox_images(Path(sandbox_dir))
+
+    return _sandbox_result_to_response(result)
+
+
+# Plot hook: Python — matplotlib.show() patched to savefig into cwd.
+# Educational snippets end with plt.show(); in a headless sandbox that call
+# would silently do nothing. The hook saves the current figure(s) instead,
+# numbered __plot_1__.png, __plot_2__.png, … (plt.close keeps numbering sane).
+_PY_PLOT_HOOK = (
+    "import matplotlib\n"
+    "matplotlib.use('Agg')\n"
+    "import matplotlib.pyplot as __plt\n"
+    "__plot_n = [0]\n"
+    "def __sandbox_show(*__a, **__kw):\n"
+    "    __figs = [__plt.figure(f) for f in __plt.get_fignums()]\n"
+    "    for __f in __figs:\n"
+    "        __plot_n[0] += 1\n"
+    "        __f.savefig('__plot_%d__.png' % __plot_n[0], dpi=110,\n"
+    "                    bbox_inches='tight')\n"
+    "    __plt.close('all')\n"
+    "__plt.show = __sandbox_show\n"
+)
+
+# Plot hook: R — redirect the base graphics device to a PNG file. Rscript has
+# no display; plot() would raise "cannot open device" on some builds or draw
+# into a null device on others. png(...) + dev.control('enable') lets the
+# user code plot normally; at exit the device closes and flushes the file.
+_R_PLOT_HOOK = (
+    "options(device = 'png', device.name = 'png')\n"
+    "png('__plot_1__.png', width = 900, height = 600, res = 110)\n"
+    "dev.control('enable')\n"
+)
+
+
+def _prepend_plot_hook(lang_key: str, code: str) -> str:
+    """Prepend the language's plot-capture hook to the user's code.
+
+    Unknown languages (java/php/…) get the code unchanged. If the user's code
+    contains an explicit savefig() to a .png path, the hook is still harmless
+    (it only wraps show()/the graphics device).
+    """
+    if lang_key == "python":
+        # Only hook when the code references matplotlib (a plain print script
+        # shouldn't pay the ~0.4s import cost of matplotlib)
+        if "matplotlib" in code or "plt." in code:
+            return _PY_PLOT_HOOK + "\n" + code
+        return code
+    if lang_key == "r":
+        # Only hook when the code calls a plotting function
+        plot_calls = ("plot(", "barplot(", "hist(", "curve(", "ggplot(", "boxplot(", "image(")
+        if any(pc in code for pc in plot_calls):
+            return _R_PLOT_HOOK + "\n" + code
+        return code
+    return code
+
+
+# Sandbox image collection limits
+_SANDBOX_IMAGE_EXTENSIONS = {".png"}
+_SANDBOX_MAX_IMAGES = 6               # cap the count (a runaway loop must not spam)
+_SANDBOX_MAX_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB per image before b64 (≈2.7 MB encoded)
+
+
+def _collect_sandbox_images(sandbox_dir: Path) -> list:
+    """Collect PNGs produced inside the sandbox → [{"data": base64, "mime": "image/png"}].
+
+    Sorted by filename so __plot_1__, __plot_2__, … keep creation order.
+    Over-limit images are skipped silently (the stdout/stderr output still
+    goes through; plots are a bonus, not a contract).
+    """
+    images = []
+    try:
+        candidates = sorted(
+            p
+            for p in sandbox_dir.iterdir()
+            if p.suffix.lower() in _SANDBOX_IMAGE_EXTENSIONS and p.is_file()
+        )
+    except OSError:
+        return images
+    import base64
+
+    for p in candidates[:_SANDBOX_MAX_IMAGES]:
+        try:
+            blob = p.read_bytes()
+        except OSError:
+            continue
+        if not blob or len(blob) > _SANDBOX_MAX_IMAGE_BYTES:
+            continue
+        images.append({"data": base64.b64encode(blob).decode("ascii"), "mime": "image/png"})
+    return images
+
+
+@app.route("/api/runtimes")
+def runtimes():
+    """GET /api/runtimes → runtime availability per language (drives the frontend playground's language button states).
+
+    Returns {languages: [{name, aliases, mode, available}]}:
+    - mode: "server" (server-side sandbox) / "browser" (browser execution)
+    - available: server-side language = runtime installed; browser language = always true
+    Generated dynamically from the LANGUAGE_RUNNERS registry (new languages appear automatically).
+    """
+    languages = []
+    for key, cfg in LANGUAGE_RUNNERS.items():
+        if cfg["client_side"]:
+            available = True
+            mode = "browser"
+        else:
+            available = bool(cfg["detect"]())
+            mode = "server"
+        languages.append(
+            {"name": key, "aliases": cfg["aliases"], "mode": mode, "available": available}
+        )
+    return jsonify({"languages": languages})
+
+
+# OPTIONS preflight (POSTs with a body need an explicit preflight response)
 @app.route("/api/config", methods=["OPTIONS"])
 @app.route("/api/upload", methods=["OPTIONS"])
 @app.route("/api/generate", methods=["OPTIONS"])
+@app.route("/api/run", methods=["OPTIONS"])
 def _preflight():
     return ("", 204)
 
 
 # ============================================================
-# 入口
+# Entry point
 # ============================================================
 
 def _resolve_host_port() -> tuple[str, int]:
-    """读取 SERVER_HOST / SERVER_PORT 环境变量（带默认值与防御性校验）。
+    """Read SERVER_HOST / SERVER_PORT env vars (with defaults and defensive validation).
 
-    - SERVER_HOST：默认 127.0.0.1（禁止默认 0.0.0.0）
-    - SERVER_PORT：默认 8080；非法值（非整数 / 越界）回退默认并 WARNING
+    - SERVER_HOST: default 127.0.0.1 (default 0.0.0.0 is forbidden)
+    - SERVER_PORT: default 8080; invalid values (non-integer / out of range) fall back to the default with a WARNING
     """
     host = os.getenv("SERVER_HOST", "127.0.0.1").strip() or "127.0.0.1"
-    # 防御：显式禁止 0.0.0.0 默认监听（环境变量显式设置时尊重用户选择，
-    # 但打印 WARNING 提醒暴露风险）
+    # Defense: 0.0.0.0 is explicitly forbidden as the default listen address (when set
+    # explicitly via env var we respect the user's choice, but print a WARNING about exposure)
     if host == "0.0.0.0":
         _safe_print(
-            "[WARNING] SERVER_HOST=0.0.0.0：服务将监听所有网络接口，"
-            "仅建议在受信任的本地网络中使用"
+            "[WARNING] SERVER_HOST=0.0.0.0: the service will listen on all network interfaces; "
+            "recommended only on trusted local networks"
         )
 
     port_raw = os.getenv("SERVER_PORT", "8080").strip()
@@ -519,18 +1274,19 @@ def _resolve_host_port() -> tuple[str, int]:
         if not (1 <= port <= 65535):
             raise ValueError
     except ValueError:
-        _safe_print(f"[WARNING] SERVER_PORT 非法（{port_raw!r}），回退默认 8080")
+        _safe_print(f"[WARNING] SERVER_PORT invalid ({port_raw!r}); falling back to default 8080")
         port = 8080
     return host, port
 
 
 def _safe_print(message: str) -> None:
-    """控制台安全打印：Windows cp1252 等非 UTF-8 控制台编码下
-    打印中文会抛 UnicodeEncodeError，此时回退为 ASCII 替换输出，
-    禁止让一条启动提示 crash 整个 server。
+    """Safe console print: on non-UTF-8 console encodings such as Windows cp1252,
+    printing Chinese text raises UnicodeEncodeError; in that case fall back to
+    ASCII replacement output. A single startup message must never crash the server.
 
-    输出统一走 stderr → stdout 的安全通道：WARNING 类提示原本就发 stderr，
-    banner 发 stdout；Windows 控制台两者编码一致，无需区分。
+    Output goes through the stdout-safe channel uniformly: WARNING-type messages
+    go to stderr and the banner to stdout; on Windows consoles both share the
+    same encoding, so no distinction is needed.
     """
     try:
         print(message, flush=True)
@@ -540,15 +1296,15 @@ def _safe_print(message: str) -> None:
         try:
             print(message.encode(encoding, "replace").decode(encoding), flush=True)
         except UnicodeEncodeError:
-            # 控制台连替换后的 ASCII 都无法输出（极端情况）→ 静默放弃
+            # Console cannot even output the ASCII-replaced text (extreme case) → give up silently
             pass
 
 
 if __name__ == "__main__":
-    # Windows cp1252 控制台下，Flask/Werkzeug 自身的启动日志（含中文或
-    # 非 ASCII 字符）同样会触发 UnicodeEncodeError crash。在入口处将
-    # stdout/stderr 一次性 reconfigure 为 UTF-8 + errors="replace"，
-    # 保证任何打印都不会终止 server（§十六 健壮性要求）。
+    # On Windows cp1252 consoles, Flask/Werkzeug's own startup logs (containing Chinese
+    # or non-ASCII characters) can also trigger a UnicodeEncodeError crash. At the entry
+    # point, reconfigure stdout/stderr once to UTF-8 + errors="replace" so that no
+    # print can terminate the server (§16 robustness requirement).
     for _stream in (sys.stdout, sys.stderr):
         _reconfigure = getattr(_stream, "reconfigure", None)
         if callable(_reconfigure):
@@ -558,6 +1314,6 @@ if __name__ == "__main__":
                 pass
     host, port = _resolve_host_port()
     _safe_print(f"Study Notes Web App: http://{host}:{port}")
-    _safe_print("按 Ctrl+C 停止服务")
-    # debug=False：生产 minded（禁止 Werkzeug 调试器，避免任意代码执行风险）
+    _safe_print("Press Ctrl+C to stop the server")
+    # debug=False: production-minded (Werkzeug debugger is forbidden to avoid arbitrary code execution risk)
     app.run(host=host, port=port, debug=False)

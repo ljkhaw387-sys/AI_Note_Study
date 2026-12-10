@@ -291,14 +291,15 @@ def test_search_index_indexes_summary_bullets_examples():
     assert 1 in index.get("无", [])
 
 
-def test_search_index_excludes_formulas_code_headings():
-    """formulas / code_blocks / images.description / heading 不参与索引。"""
+def test_search_index_excludes_formulas_code_includes_headings():
+    """formulas / images.path 不参与索引；raw_heading 与 code_blocks 参与索引。"""
     data = merge_chunk_results(
         [_chunk_result(1, [_section(
-            "Xylophone Topic",   # 独特 heading 词 → 不应入索引
+            "Xylophone Topic",   # 独特 heading 词 → 应入索引（可搜章节标题）
             summary="正常摘要内容",
             # bullets/examples 覆盖为空：_section 默认会把 heading 拼进 bullets，
-            # 那会经 bullets（合法索引字段）混入 heading 词，干扰本用例的排除断言
+            # 那会经 bullets（合法索引字段）混入 heading 词；此处显式清空以
+            # 单独验证 raw_heading 字段本身的索引行为
             bullets=[],
             examples=[],
             formulas=["zzz_unique_formula"],
@@ -310,9 +311,11 @@ def test_search_index_excludes_formulas_code_headings():
         "input/source.pdf",
     )
     index = build_search_index_from_data(data)
-    assert "xylophone" not in index          # heading 不索引
+    assert "xylophone" in index               # raw_heading 参与索引（修订：章节标题可搜）
+    assert "topic" in index                   # heading 全词索引
     assert "zzz_unique_formula" not in index  # formulas 不索引
-    assert "qqq_unique_code" not in index     # code_blocks 不索引
+    assert "qqq_unique_code" in index         # code_blocks 参与索引（修订：代码内容可搜）
+    assert "python" in index                  # code_blocks 的 language 也入索引
     assert "www_unique_desc" not in index     # images.description 不索引
     # summary 正常索引：中文按单字切分（已知限制：MVP 单字策略）
     assert "正" in index and "常" in index

@@ -100,7 +100,7 @@ def test_missing_top_field_raises():
 def test_formula_delimiters_rejected(bad_formula):
     """formulas 含 $$ / \\[ \\] 分隔符时被拒绝。"""
     section = _make_section(0, formulas=[bad_formula])
-    with pytest.raises(ValidationError, match="禁止分隔符"):
+    with pytest.raises(ValidationError, match="forbidden delimiter"):
         SectionSchema.model_validate(section)
 
 
@@ -109,7 +109,7 @@ def test_formula_delimiters_rejected(bad_formula):
 def test_section_index_not_zero_based_rejected():
     """section_index 从非 0 开始（如 1）时，DataSchema 一致性校验拒绝。"""
     data = _make_data([_make_section(1)])  # 位置 0 的 section_index=1 → 不连续
-    with pytest.raises(ValidationError, match="不连续"):
+    with pytest.raises(ValidationError, match="not consecutive"):
         DataSchema.model_validate(data)
 
 
@@ -124,7 +124,7 @@ def test_section_index_negative_rejected():
 def test_total_sections_mismatch_rejected():
     """total_sections 与实际 sections 数量不符时被拒绝。"""
     data = _make_data([_make_section(0), _make_section(1)], total_sections=5)
-    with pytest.raises(ValidationError, match="不符"):
+    with pytest.raises(ValidationError, match="does not match"):
         DataSchema.model_validate(data)
 
 
@@ -138,13 +138,13 @@ def test_page_range_not_one_based_rejected():
 
 def test_page_range_start_greater_than_end_rejected():
     """page_range start > end 时被拒绝。"""
-    with pytest.raises(ValidationError, match="不得大于"):
+    with pytest.raises(ValidationError, match="must not be greater"):
         SectionSchema.model_validate(_make_section(0, page_range=[5, 3]))
 
 
 def test_page_range_wrong_length_rejected():
     """page_range 不是两个元素时被拒绝。"""
-    with pytest.raises(ValidationError, match="两个元素"):
+    with pytest.raises(ValidationError, match="two elements"):
         SectionSchema.model_validate(_make_section(0, page_range=[1, 2, 3]))
 
 

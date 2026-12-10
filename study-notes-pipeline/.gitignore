@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+
+# Local environment / secrets
+.env
+
+# Runtime output (per-subject: data, caches, extracted images, logs)
+library/*/output/cache/
+library/*/output/checkpoints/
+library/*/output/images/
+library/*/output/logs/
+library/*/output/parsed_text.txt
+library/*/output/parsed_*.txt
+library/*/output/data.json
+library/*/output/search_index.json
+library/*/output/files_state.json
+library/*/output/edits.json
+library/*/output/.file_hash
+
+# User-uploaded sources — keep out of the repo
+library/*/input/
+
+# Scratch / debugging tools
+_check.jsx
+_verify_ui.py

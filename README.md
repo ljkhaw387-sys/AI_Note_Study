@@ -26,6 +26,11 @@ compiled in the browser via Babel).
 - **UI internationalization** — Chinese/English UI via the `LANGUAGES`
   dictionary in `static/app.js`. Adding a language = adding one dictionary
   entry; every component picks strings through `t(key, params)`.
+- **Code fidelity flags** — every code block is checked (deterministically,
+  zero LLM cost) against the source text after merging. Blocks that are not a
+  verbatim match — the LLM may have rewritten or hallucinated them — carry an
+  `unverified: true` flag in `data.json` and show a "⚠ 未核对 / Unverified"
+  badge in the UI so students know to cross-check the original document.
 
 ## Quick Start
 
@@ -63,7 +68,7 @@ study-notes-pipeline/
 │   ├── input/            # PDF/PPTX sources
 │   └── output/           # data.json, search_index.json, files_state.json,
 │                         # images/, cache/, checkpoints/, logs
-└── tests/                # pytest suite (56 tests)
+└── tests/                # pytest suite (59 tests)
 ```
 
 ## Configuration (.env)
@@ -94,7 +99,7 @@ failure · `7` prompt template validation failure.
 ## Tests
 
 ```bash
-python -X utf8 -m pytest tests/ -q    # 56 tests
+python -X utf8 -m pytest tests/ -q    # 59 tests
 ```
 
 ## Notes & Gotchas

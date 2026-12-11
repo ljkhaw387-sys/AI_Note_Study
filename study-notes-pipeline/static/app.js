@@ -101,6 +101,10 @@ const LANGUAGES = {
     'nav.sections': '个小节',
     // Top bar
     'topbar.upload': '＋ 上传新文件',
+    'topbar.export': '⬇ 导出 Markdown',
+    'topbar.export.hint': '把整份笔记下载为 Markdown 文件（含公式和代码）',
+    'topbar.flashcards': '🃏 记忆卡片',
+    'topbar.flashcards.hint': '用每节的要点做自测卡片：点击翻面，← → 切换',
     'topbar.dark.on': '☀️ 亮色',
     'topbar.dark.off': '🌙 暗色',
     'topbar.dark.title.on': '切换到亮色模式',
@@ -116,8 +120,6 @@ const LANGUAGES = {
     'search.placeholder.disabled': '搜索不可用',
     'search.message.unavailable': '搜索不可用',
     'search.message.noHits': '未找到相关内容',
-    'search.message.oneHit': '找到 1 个相关小节',
-    'search.message.hits': '找到 {n} 个相关小节',
     'search.results.title': '搜索结果',
     'search.results.query': '关键词：{query}',
     'search.results.count': '{n} 个小节包含该内容',
@@ -163,6 +165,9 @@ const LANGUAGES = {
     'topbar.delete.hint': '删除本科目的已生成笔记（保留上传的源文件）',
     'topbar.delete.confirm': '确定删除科目「{subject}」的已生成笔记？\n（上传的源文件会保留，可随时重新生成）',
     'topbar.delete.fail': '删除失败：{msg}',
+    'topbar.delete.confirmTitle': '删除笔记',
+    'topbar.delete.confirmYes': '删除',
+    'topbar.delete.confirmNo': '取消',
     // Section editing
     'edit.button': '✏️ 编辑',
     'edit.save': '💾 保存',
@@ -175,20 +180,31 @@ const LANGUAGES = {
     'edit.addCode': '＋ 添加代码块',
     'edit.remove': '✕ 删除',
     'edit.imageDescPlaceholder': '图片说明…',
-    'edit.invalidList': '「{field}」必须是文本列表（每行一条）',
-    'edit.invalidString': '「{field}」必须是文本',
-    'edit.invalidCode': '代码块 {n}：语言与代码都必须是文本',
     'edit.emptyNotAllowed': '标题不能为空',
-    // Chapter navigation
-    'chapter.prev': '上一章',
-    'chapter.next': '下一章',
-    'chapter.position': '{n} / {m}',
     // Page (section) navigation within a chapter
     'page.prev': '上一页',
     'page.next': '下一页',
     'page.position': '第 {n} / {m} 页',
+    'page.positionGlobal': '{chapter} · 第 {n} / {m} 页',
     'run.exitCode': 'exit code: {n}',
     'empty.sections': '笔记内容为空（sections 数量为 0）',
+    // Flashcards
+    'flashcards.empty': '没有可用的记忆卡片（笔记里没有要点）',
+    'flashcards.position': '{n} / {m} · 已记住 {k}/{t}',
+    'flashcards.shuffle': '🔀 随机',
+    'flashcards.unshuffle': '↩ 按顺序',
+    'flashcards.flipHint': '点击或按空格键翻面',
+    'flashcards.answerLabel': '出自：',
+    'flashcards.prev': '上一张',
+    'flashcards.next': '下一张',
+    'flashcards.markKnown': '✓ 记住了',
+    'flashcards.markUnknown': '✗ 没记住',
+    'flashcards.unknownOnly': '只复习没记住',
+    'flashcards.showAll': '显示全部',
+    'flashcards.progress': '（已记住 {n}/{m}）',
+    // Code fidelity flag (merger marks blocks not found verbatim in the source)
+    'code.unverified': '⚠ 未核对',
+    'code.unverified.hint': '此代码块与原文不完全一致（可能是 AI 转写偏差），请对照原始文档',
     // Errors / status
     'error.title': '无法加载笔记数据，请确认 server.py 正在运行',
     'error.hint.prefix': '启动命令：',
@@ -249,7 +265,13 @@ const LANGUAGES = {
     'setup.msg.internal': '[内部错误] {msg}',
     'setup.msg.uploadHttp': '上传失败 HTTP {status}',
     'setup.msg.generateHttp': '启动失败 HTTP {status}',
-    'setup.lang.option': '语言 / Language',
+
+    // UI-layer translation table for chapter names the MERGER coins itself
+    // (document-derived names like "Task 1" are data and never translated).
+    // Consumed by localizeChapterName.
+    chapterNames: {
+      'Document Overview': '文档概览',
+    },
   },
   en: {
     label: 'English',
@@ -259,6 +281,10 @@ const LANGUAGES = {
     'nav.pending': 'pending',
     'nav.sections': ' sections',
     'topbar.upload': '＋ Upload new file',
+    'topbar.export': '⬇ Export Markdown',
+    'topbar.export.hint': 'Download the full notes as a Markdown file (formulas and code included)',
+    'topbar.flashcards': '🃏 Flashcards',
+    'topbar.flashcards.hint': 'Self-test cards from each section’s bullets: click to flip, ← → to navigate',
     'topbar.dark.on': '☀️ Light',
     'topbar.dark.off': '🌙 Dark',
     'topbar.dark.title.on': 'Switch to light mode',
@@ -273,8 +299,6 @@ const LANGUAGES = {
     'search.placeholder.disabled': 'Search unavailable',
     'search.message.unavailable': 'Search unavailable',
     'search.message.noHits': 'No matching sections',
-    'search.message.oneHit': 'Found 1 matching section',
-    'search.message.hits': 'Found {n} matching sections',
     'search.results.title': 'Search results',
     'search.results.query': 'Query: {query}',
     'search.results.count': '{n} sections contain this content',
@@ -319,6 +343,9 @@ const LANGUAGES = {
     'topbar.delete.hint': "Delete this subject's generated notes (uploaded source files are kept)",
     'topbar.delete.confirm': "Delete the generated notes of subject \"{subject}\"?\n(uploaded source files are kept; you can regenerate anytime)",
     'topbar.delete.fail': 'Delete failed: {msg}',
+    'topbar.delete.confirmTitle': 'Delete notes',
+    'topbar.delete.confirmYes': 'Delete',
+    'topbar.delete.confirmNo': 'Cancel',
     // Section editing
     'edit.button': '✏️ Edit',
     'edit.save': '💾 Save',
@@ -331,20 +358,30 @@ const LANGUAGES = {
     'edit.addCode': '＋ Add code block',
     'edit.remove': '✕ Remove',
     'edit.imageDescPlaceholder': 'Image description…',
-    'edit.invalidList': '"{field}" must be a list of text (one per line)',
-    'edit.invalidString': '"{field}" must be text',
-    'edit.invalidCode': 'Code block {n}: language and code must both be text',
     'edit.emptyNotAllowed': 'Heading cannot be empty',
-    // Chapter navigation
-    'chapter.prev': 'Previous chapter',
-    'chapter.next': 'Next chapter',
-    'chapter.position': '{n} / {m}',
     // Page (section) navigation within a chapter
     'page.prev': 'Previous page',
     'page.next': 'Next page',
     'page.position': 'Page {n} / {m}',
+    'page.positionGlobal': '{chapter} · Page {n} / {m}',
     'run.exitCode': 'exit code: {n}',
     'empty.sections': 'Notes are empty (0 sections)',
+    // Flashcards
+    'flashcards.empty': 'No flashcards available (no bullets in the notes)',
+    'flashcards.position': '{n} / {m} · {k}/{t} known',
+    'flashcards.shuffle': '🔀 Shuffle',
+    'flashcards.unshuffle': '↩ In order',
+    'flashcards.flipHint': 'Click or press space to flip',
+    'flashcards.answerLabel': 'From:',
+    'flashcards.prev': 'Previous',
+    'flashcards.next': 'Next',
+    'flashcards.markKnown': '✓ Got it',
+    'flashcards.markUnknown': '✗ Missed it',
+    'flashcards.unknownOnly': 'Review missed only',
+    'flashcards.showAll': 'Show all',
+    'flashcards.progress': '({n}/{m} known)',
+    'code.unverified': '⚠ Unverified',
+    'code.unverified.hint': 'This code block does not match the source document verbatim (possible AI transcription drift) — cross-check the original',
     'error.title': 'Cannot load notes — is server.py running?',
     'error.hint.prefix': 'Start with: ',
     'error.hint.mid': ', then open ',
@@ -402,7 +439,13 @@ const LANGUAGES = {
     'setup.msg.internal': '[Internal error] {msg}',
     'setup.msg.uploadHttp': 'Upload failed HTTP {status}',
     'setup.msg.generateHttp': 'Start failed HTTP {status}',
-    'setup.lang.option': '语言 / Language',
+
+    // UI-layer translation table for chapter names the MERGER coins itself
+    // (document-derived names like "Task 1" are data and never translated).
+    // Consumed by localizeChapterName.
+    chapterNames: {
+      '文档概览': 'Document Overview',
+    },
   },
 };
 
@@ -430,8 +473,13 @@ function detectUiLang() {
   return 'zh';
 }
 
-/** Current UI language code ('zh' / 'en' / …; fixed for the page lifetime, switching = full page reload) */
-const UI_LANG = detectUiLang();
+/** Current UI language code ('zh' / 'en' / …). Mutable: the language toggle
+ * updates it and bumps a React state so the whole tree re-renders in place —
+ * no page reload, no lost reading position (reload-free switching). */
+let UI_LANG = detectUiLang();
+/** Language epoch: bumped on every switch; App renders it into a key so all
+ * components re-render with the fresh UI_LANG without remounting state. */
+let UI_LANG_EPOCH = 0;
 
 /**
  * Lookup function: t('key', {n: 3}) → copy in the current language; missing key falls back
@@ -453,16 +501,26 @@ function t(key, params) {
 }
 
 /**
- * Switch the UI language: write localStorage + full page reload (with ?lang= so links are shareable).
- * Language state stays out of React state — switching reloads immediately, avoiding a half-translated UI.
+ * Switch the UI language: update the module-level UI_LANG and bump the epoch.
+ * The App subscribes to the epoch (useState + effect below) and re-renders the
+ * whole tree in place — instant, no navigation, reading position preserved.
+ * localStorage + URL are still updated so links stay shareable and reloads
+ * keep the chosen language.
  * @param {string} lang target language code (must be defined in LANGUAGES)
  */
 function switchUiLang(lang) {
-  if (!LANGUAGES[lang]) return;
+  if (!LANGUAGES[lang] || lang === UI_LANG) return;
+  UI_LANG = lang;
+  UI_LANG_EPOCH += 1;
   safeSetLocalStorage(LANG_STORAGE_KEY, lang);
-  const params = new URLSearchParams(window.location.search);
-  params.set('lang', lang);
-  window.location.href = '?' + params.toString();
+  try {
+    const params = new URLSearchParams(window.location.search);
+    params.set('lang', lang);
+    window.history.replaceState(null, '', '?' + params.toString() + window.location.hash);
+  } catch (e) {
+    /* history unavailable → localStorage alone is fine */
+  }
+  window.dispatchEvent(new CustomEvent('notes-lang-change'));
 }
 
 /* ============================================================
@@ -631,7 +689,8 @@ async function fetchJson(url, options) {
     });
   } catch (networkError) {
     // Network-layer failure (server not started / DNS failure / offline)
-    throw new Error('网络请求失败: ' + (networkError && networkError.message ? networkError.message : String(networkError)));
+    const msg = networkError && networkError.message ? networkError.message : String(networkError);
+    throw new Error(t('net.fail').replace('{msg}', msg));
   }
   if (!response.ok) {
     throw new Error('HTTP ' + response.status + ' ' + response.statusText);
@@ -639,7 +698,7 @@ async function fetchJson(url, options) {
   try {
     return await response.json();
   } catch (parseError) {
-    throw new Error('JSON 解析失败（响应可能不是合法 JSON）');
+    throw new Error(t('net.json'));
   }
 }
 
@@ -852,8 +911,14 @@ const JS_REPL = {
   _seq: 0,              // request id counter
   _pending: new Map(),  // id → {resolve, reject}
   _listener: null,      // the mounted message listener (added once)
+  _ready: false,        // the iframe's boot handshake was received
+  _bootWaiters: [],     // callbacks waiting for the iframe to finish booting
 
-  /** The iframe bootstrap document: a postMessage REPL inside a sandbox. */
+  /** The iframe bootstrap document: a postMessage REPL inside a sandbox.
+   * On boot it posts {replReady: true} so the parent knows the message
+   * listener is live — a fixed-delay post raced srcdoc boot and lost the
+   * first run of every fresh session (the message arrived before the
+   * listener existed and was dropped → 5s timeout). */
   _doc:
     '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>' +
     '<script>' +
@@ -879,6 +944,7 @@ const JS_REPL = {
     ' logs = [];' +
     ' ev.source.postMessage(response, "*");' +
     '});' +
+    'try { parent.postMessage({ replReady: true }, "*"); } catch (e) {}' +
     '</scr' + 'ipt></body></html>',
 
   /** Get (or lazily create) the session iframe. */
@@ -891,6 +957,7 @@ const JS_REPL = {
     el.srcdoc = this._doc;
     document.body.appendChild(el);
     this._iframe = el;
+    this._ready = false;
     if (!this._listener) {
       this._listener = function (ev) {
         let msg;
@@ -899,7 +966,16 @@ const JS_REPL = {
         } catch (e) {
           return;
         }
-        if (!msg || typeof msg !== 'object' || typeof msg.id !== 'number') return;
+        if (!msg || typeof msg !== 'object') return;
+        // Boot handshake: the iframe's listener is live from this moment on
+        if (msg.replReady === true) {
+          JS_REPL._ready = true;
+          const waiters = JS_REPL._bootWaiters;
+          JS_REPL._bootWaiters = [];
+          for (let i = 0; i < waiters.length; i++) waiters[i]();
+          return;
+        }
+        if (typeof msg.id !== 'number') return;
         const waiter = JS_REPL._pending.get(msg.id);
         if (waiter) {
           JS_REPL._pending.delete(msg.id);
@@ -922,6 +998,8 @@ const JS_REPL = {
       this._iframe.remove();
       this._iframe = null;
     }
+    this._ready = false;
+    this._bootWaiters = [];
     this._pending.clear();
   },
 
@@ -931,22 +1009,41 @@ const JS_REPL = {
       function (resolve) {
         const frame = JS_REPL._frame();
         const id = ++JS_REPL._seq;
-        // Iframe boot is async (srcdoc load); a ready-check message guarantees
-        // the listener inside is up before we send (worst case one retry tick).
+        // NEVER touch frame.contentWindow.document: a srcdoc iframe sandboxed
+        // with only allow-scripts has an OPAQUE origin, so reading .document
+        // (even .readyState) throws a cross-origin SecurityError. Instead the
+        // iframe posts {replReady} on boot; run() waits for it (or proceeds
+        // immediately when already booted) before posting the code.
         function post() {
           JS_REPL._pending.set(id, resolve);
-          frame.contentWindow.postMessage({ id: id, code: code }, '*');
+          try {
+            frame.contentWindow.postMessage({ id: id, code: code }, '*');
+          } catch (e) {
+            JS_REPL._pending.delete(id);
+            resolve({ ok: false, stdout: '', stderr: String(e && e.message ? e.message : e), error: 'postMessage failed', exit_code: 1 });
+          }
         }
-        if (frame.contentWindow && frame.contentWindow.document.readyState === 'complete') {
+        if (JS_REPL._ready) {
           post();
         } else {
-          setTimeout(post, 60);
+          JS_REPL._bootWaiters.push(post);
         }
         // Timeout guard: a sandboxed iframe that never answers (extreme case)
         setTimeout(function () {
           if (JS_REPL._pending.has(id)) {
             JS_REPL._pending.delete(id);
             resolve({ ok: false, stdout: '', stderr: 'REPL session timeout', error: 'timeout', exit_code: 1 });
+          } else if (JS_REPL._pending.size === 0) {
+            // Still waiting for the boot handshake itself (iframe never came
+            // up) → flush this run's queued post so it isn't lost silently
+            const w = JS_REPL._bootWaiters;
+            for (let i = 0; i < w.length; i++) {
+              if (w[i] === post) {
+                JS_REPL._bootWaiters = w.filter(function (f) { return f !== post; });
+                resolve({ ok: false, stdout: '', stderr: 'REPL session failed to start', error: 'boot timeout', exit_code: 1 });
+                return;
+              }
+            }
           }
         }, 5000);
       }
@@ -1079,7 +1176,7 @@ async function executeCode(code, language, sessionKey) {
   return result;
 }
 
-function CodeBlock({ language, code, sessionKey }) {
+function CodeBlock({ language, code, sessionKey, unverified }) {
   const codeRef = useRef(null);
   const rawCode = typeof code === 'string' ? code : String(code == null ? '' : code);
   const rawLang = typeof language === 'string' ? language.toLowerCase().trim() : '';
@@ -1166,6 +1263,11 @@ function CodeBlock({ language, code, sessionKey }) {
     <div className="mb-4">
       <div className="notes-code-header">
         <span className="notes-code-lang-tag">{lang}</span>
+        {unverified ? (
+          <span className="notes-code-unverified" title={t('code.unverified.hint')}>
+            {t('code.unverified')}
+          </span>
+        ) : null}
         {registered ? (
           <button
             type="button"
@@ -1216,7 +1318,7 @@ function CodeBlock({ language, code, sessionKey }) {
                 <div className="notes-run-stdout">{t('run.noOutput')}</div>
               ) : null}
               {runOutput.exit_code != null && runOutput.exit_code !== 0 ? (
-                <div className="notes-run-exit">exit code: {runOutput.exit_code}</div>
+                <div className="notes-run-exit">{t('run.exitCode', { n: runOutput.exit_code })}</div>
               ) : null}
               {runOutput.preview_html ? (
                 <iframe
@@ -1268,7 +1370,15 @@ function CodeList({ codeBlocks, sessionKey }) {
       {codeBlocks.map(function (cb, i) {
         // Defensive: one corrupt entry does not take down the whole page
         if (!cb || typeof cb !== 'object') return null;
-        return <CodeBlock key={i} language={cb.language} code={cb.code} sessionKey={sessionKey} />;
+        return (
+          <CodeBlock
+            key={i}
+            language={cb.language}
+            code={cb.code}
+            sessionKey={sessionKey}
+            unverified={cb.unverified === true}
+          />
+        );
       })}
     </div>
   );
@@ -1390,6 +1500,77 @@ function ImageList({ images }) {
         if (!img || typeof img !== 'object') return null;
         return <ImageBlock key={i} image={img} />;
       })}
+    </div>
+  );
+}
+
+/**
+ * ConfirmDialog —— a themed in-app confirmation (replaces the native
+ * window.confirm for destructive actions; round-4 audit: the native dialog
+ * froze the page, ignored dark mode, and broke the app's visual language).
+ * Same overlay conventions as ImageLightbox: Esc/backdrop/× cancel; the
+ * destructive action is opt-in via the explicit button only.
+ *
+ * @param {string}   props.title     dialog heading
+ * @param {string}   props.message   body text (plain text, \n → line breaks)
+ * @param {string}   [props.yesLabel] confirm button label
+ * @param {string}   [props.noLabel]  cancel button label
+ * @param {boolean}  [props.danger]   red confirm button (destructive action)
+ * @param {function} props.onConfirm proceed
+ * @param {function} props.onCancel  dismiss without acting
+ */
+function ConfirmDialog({ title, message, yesLabel, noLabel, danger, onConfirm, onCancel }) {
+  const onConfirmStable = useCallback(onConfirm, [onConfirm]);
+  const onCancelStable = useCallback(onCancel, [onCancel]);
+  useEffect(
+    function () {
+      function onKey(e) {
+        if (e.key === 'Escape') onCancelStable();
+      }
+      window.addEventListener('keydown', onKey);
+      return function () {
+        window.removeEventListener('keydown', onKey);
+      };
+    },
+    [onCancelStable]
+  );
+  const lines = String(message || '').split('\n');
+  return (
+    <div
+      className="notes-lightbox-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      onClick={function (e) {
+        if (e.target === e.currentTarget) onCancelStable();
+      }}
+    >
+      <div className="notes-confirm-dialog">
+        <button
+          type="button"
+          className="notes-lightbox-close"
+          aria-label={t('modal.close')}
+          onClick={onCancelStable}
+        >
+          ×
+        </button>
+        <h3 className="notes-confirm-title">{title}</h3>
+        {lines.map(function (line, i) {
+          return line ? <p key={i} className="notes-confirm-message">{line}</p> : null;
+        })}
+        <div className="notes-confirm-actions">
+          <button type="button" className="notes-confirm-cancel" onClick={onCancelStable}>
+            {noLabel || t('edit.cancel')}
+          </button>
+          <button
+            type="button"
+            className={'notes-confirm-yes' + (danger ? ' notes-confirm-danger' : '')}
+            onClick={onConfirmStable}
+          >
+            {yesLabel || t('edit.save')}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1845,7 +2026,7 @@ function Sidebar({ sections, onNavigate, chapters }) {
         {groups.map(function (g) {
           return (
             <div key={g.name} className="notes-sidebar-group">
-              <div className="notes-sidebar-group-title">{g.name}</div>
+              <div className="notes-sidebar-group-title">{localizeChapterName(g.name)}</div>
               {g.section_indices.map(function (si) {
                 const s = sections[si];
                 if (!s) return null;
@@ -1857,6 +2038,23 @@ function Sidebar({ sections, onNavigate, chapters }) {
       </nav>
     </aside>
   );
+}
+
+/** UI-layer localization of merger-generated chapter names. The chapter names
+ * come from data.json (derived from the source document's numbering, e.g.
+ * "Task 1"), which is data — but labels merger.py coins itself (currently
+ * "文档概览" / "Document Overview") follow the UI language. Others pass
+ * through unchanged (translating content would misrepresent the source
+ * document). The mapping table lives in the i18n dictionaries under
+ * chapterNames (one entry per coined label), not hardcoded branches, so a
+ * new coined label in merger.py only needs a dictionary row here. */
+function localizeChapterName(name) {
+  if (typeof name !== 'string') return '';
+  const table = LANGUAGES[UI_LANG] && LANGUAGES[UI_LANG].chapterNames;
+  if (table && Object.prototype.hasOwnProperty.call(table, name)) {
+    return table[name];
+  }
+  return name;
 }
 
 /* ============================================================
@@ -1879,12 +2077,17 @@ function Sidebar({ sections, onNavigate, chapters }) {
  * @param {string}   props.searchMessage search result notice text
  * @param {function} props.onQueryChange input change callback (App clears stale notices)
  */
-function SearchBar({ searchReady, searchIndex, onSearch, searchMessage, onQueryChange }) {
+function SearchBar({ searchReady, searchIndex, onSearch, searchMessage, onQueryChange, resultsOpen }) {
   const [query, setQuery] = useState('');
-
-  // Controlled input (value bound directly; the "focused input not re-rendering"
-  // concern doesn't apply: typing itself is user-triggered, and the state update
-  // immediately reflects what the user typed)
+  // Live search: typing triggers the search after a 250ms debounce (Enter or
+  // the button still search immediately). Typing "batt" shows battery hits
+  // without a click — the affordance the input implies.
+  const debounceRef = useRef(null);
+  useEffect(function () {
+    return function () {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
+  }, []);
 
   // searchReady=null (index loading) → show "Loading search index…" rather than
   // the misleading "search unavailable"; false → truly unavailable, disabled
@@ -1896,11 +2099,16 @@ function SearchBar({ searchReady, searchIndex, onSearch, searchMessage, onQueryC
       ? t('search.placeholder.ready')
       : t('search.placeholder.disabled');
 
-  function handleSubmit(e) {
-    e.preventDefault();
+  function runSearch() {
     if (!searchReady || typeof onSearch !== 'function') return;
     // Tokenization matches the backend (shared tokenizeQuery function)
     onSearch(query, searchIndex);
+  }
+
+  function handleSubmit(e) {
+    e.preventDefault();
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    runSearch();
   }
 
   return (
@@ -1916,6 +2124,19 @@ function SearchBar({ searchReady, searchIndex, onSearch, searchMessage, onQueryC
             setQuery(e.target.value);
             // Input changed → clear the stale notice from the previous search
             if (typeof onQueryChange === 'function') onQueryChange();
+            // Live search: debounce 250ms so fast typing doesn't spam the index.
+            // Clearing the box counts too: an empty query reaches onSearch,
+            // whose empty-token branch closes the results view and returns to
+            // the notes (otherwise the UI would stay stuck on stale results
+            // with an empty input).
+            if (debounceRef.current) clearTimeout(debounceRef.current);
+            const q = e.target.value;
+            if (q.trim() || resultsOpen) {
+              debounceRef.current = setTimeout(function () {
+                debounceRef.current = null;
+                if (typeof onSearch === 'function') onSearch(q, searchIndex);
+              }, 250);
+            }
           }}
           aria-label={t('search.label')}
         />
@@ -1992,12 +2213,17 @@ function highlightQueryTokens(text, query) {
 }
 
 function SearchResultsView({ results, query, onOpen, onBack }) {
+  // Display-only truncation of the echoed query (a 10k-char paste used to
+  // flood the header and the whole results view; the tokens/highlights are
+  // unaffected — this is purely what the header renders)
+  const displayQuery =
+    typeof query === 'string' && query.length > 80 ? query.slice(0, 80) + '…' : query;
   return (
     <main className="notes-content notes-search-results">
       <div className="notes-search-results-header">
         <h2 className="notes-search-results-title">{t('search.results.title')}</h2>
         <span className="notes-search-results-query">
-          {t('search.results.query', { query: query })}
+          {t('search.results.query', { query: displayQuery })}
         </span>
         <span className="notes-search-results-count">
           {t('search.results.count', { n: results.length })}
@@ -2045,6 +2271,306 @@ function SearchResultsView({ results, query, onOpen, onBack }) {
       )}
     </main>
   );
+}
+
+/* ============================================================
+ * 6c. FlashcardsView —— flashcard drill mode built from section bullets
+ * ============================================================ */
+/**
+ * A lightweight self-test mode: every section bullet becomes a flashcard
+ * (front = the bullet text, back = the section heading it belongs to, i.e.
+ * "which section does this point come from?"). Click/space flips the card,
+ * ‹ › or arrow keys move between cards, "shuffle" randomizes the order.
+ * No server round-trips — the cards are derived from the already-loaded
+ * data.json in memory.
+ *
+ * @param {object}   props.sections  data.sections (the same array the notes view uses)
+ * @param {Array}    props.chapters  data.chapters (for the chapter badge)
+ * @param {function} props.onBack    return to the notes view
+ */
+function FlashcardsView({ sections, chapters, onBack }) {
+  // Card derivation: one entry per bullet (stable order — section_index then
+  // bullet position — so shuffle has a well-defined baseline)
+  const cards = useMemo(
+    function () {
+      const out = [];
+      for (let i = 0; i < (sections || []).length; i++) {
+        const s = sections[i];
+        const bullets = Array.isArray(s && s.bullets) ? s.bullets : [];
+        const chapter = chapterOfSectionStatic(sections, chapters, i);
+        for (let b = 0; b < bullets.length; b++) {
+          const text = typeof bullets[b] === 'string' ? bullets[b].trim() : '';
+          if (!text) continue;
+          out.push({
+            sectionIndex: i,
+            heading: (s && s.raw_heading) || t('section.unnamed'),
+            chapter: localizeChapterName(chapter),
+            front: text,
+          });
+        }
+      }
+      return out;
+    },
+    [sections, chapters]
+  );
+
+  const [order, setOrder] = useState(null); // null → natural order; array → shuffled indices
+  const [pos, setPos] = useState(0); // cursor into the effective sequence
+  const [flipped, setFlipped] = useState(false);
+  // Self-assessment state: marks[cardIndex] = 'known' | 'unknown' (undefined → unseen).
+  // Drives the progress counter and the "只复习没记住" filter (simple spaced-
+  // repetition flavor: unknown cards keep coming back until marked known).
+  // Persisted per subject in localStorage so progress survives leaving and
+  // re-entering the flashcards view (and page reloads); keyed by card text
+  // (not index) so it stays correct when sections/bullets shift.
+  const [marks, setMarks] = useState(function () {
+    try {
+      const raw = safeGetLocalStorage('notes.flashmarks.' + CURRENT_SUBJECT);
+      const saved = raw ? JSON.parse(raw) : null;
+      return saved && typeof saved === 'object' ? saved : {};
+    } catch (e) {
+      return {};
+    }
+  });
+  const [unknownOnly, setUnknownOnly] = useState(false);
+
+  // Persist marks whenever they change (writes are cheap and debounced by React
+  // batching). Keys are card text, and cards can disappear when the notes are
+  // regenerated or deleted — write back ONLY the marks of cards that still
+  // exist so the store cannot grow without bound across regenerations
+  // (round-4 audit finding; deleting the notes also stops re-feeding stale keys).
+  useEffect(
+    function () {
+      const live = {};
+      for (let i = 0; i < cards.length; i++) {
+        const k = cards[i].front;
+        if (marks[k] !== undefined) live[k] = marks[k];
+      }
+      safeSetLocalStorage('notes.flashmarks.' + CURRENT_SUBJECT, JSON.stringify(live));
+    },
+    [marks, cards]
+  );
+
+  // Effective card sequence: natural order or the shuffled permutation
+  const sequence = useMemo(
+    function () {
+      if (!order) return cards.map(function (_, i) { return i; });
+      return order;
+    },
+    [order, cards]
+  );
+  const total = sequence.length;
+  const safePos = total === 0 ? 0 : Math.min(pos, total - 1);
+  const card = total > 0 ? cards[sequence[safePos]] : null;
+
+  const knownCount = useMemo(
+    function () {
+      let n = 0;
+      for (let i = 0; i < cards.length; i++) {
+        if (marks[cards[i].front] === 'known') n++;
+      }
+      return n;
+    },
+    [marks, cards]
+  );
+
+  /** Move to an adjacent card, resetting the flip state. Clamped, not
+   * wrapped: going "previous" from the first card (a mid-review mis-click)
+   * staying put beats being teleported to the end of the deck — the wrap
+   * destroyed the sense of position (round-4 audit finding). */
+  function go(delta) {
+    if (total === 0) return;
+    setPos(function (p) {
+      const next = p + delta;
+      if (next < 0) return 0;
+      if (next > total - 1) return total - 1;
+      return next;
+    });
+    setFlipped(false);
+  }
+
+  /** Mark the current card then advance. 'unknown' cards stay in the unknown
+   * set; 'known' cards drop out of the "只复习没记住" filter once active. */
+  function markAndGo(mark) {
+    if (!card) return;
+    setMarks(function (m) {
+      const next = Object.assign({}, m);
+      next[card.front] = mark;
+      return next;
+    });
+    go(1);
+  }
+
+  /** Shuffle the card order (Fisher–Yates). A second press restores the natural order. */
+  function toggleShuffle() {
+    if (order) {
+      setOrder(null);
+    } else {
+      const idx = cards.map(function (_, i) { return i; });
+      for (let i = idx.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        const tmp = idx[i]; idx[i] = idx[j]; idx[j] = tmp;
+      }
+      setOrder(idx);
+    }
+    setPos(0);
+    setFlipped(false);
+  }
+
+  /** Filter to cards not yet marked known (and back). Position resets to 0. */
+  function toggleUnknownOnly() {
+    const next = !unknownOnly;
+    setUnknownOnly(next);
+    if (next) {
+      const filtered = sequence.filter(function (ci) { return marks[cards[ci].front] !== 'known'; });
+      setOrder(filtered.length > 0 ? filtered : sequence);
+    } else {
+      setOrder(null);
+    }
+    setPos(0);
+    setFlipped(false);
+  }
+
+  // Keyboard navigation: ← → move, space/enter flips, Esc exits (matches the lightbox keys).
+  // Guard: when focus is on an interactive control (the search input, or the
+  // nav/shuffle buttons) the browser's native behavior wins — Enter must
+  // activate a focused button, and space/arrows must type/move the caret in
+  // the search box. Only free-floating keys (no focused control) drive the cards.
+  useEffect(
+    function () {
+      function onKey(e) {
+        const tgt = e.target;
+        if (tgt && tgt !== window && tgt !== document.body) {
+          const tag = (tgt.tagName || '').toLowerCase();
+          if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button' || tgt.isContentEditable) {
+            return; // let the focused control handle its own keys
+          }
+        }
+        if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
+        else if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
+        else if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); setFlipped(function (f) { return !f; }); }
+        else if (e.key === 'Escape') { onBack(); }
+      }
+      window.addEventListener('keydown', onKey);
+      return function () { window.removeEventListener('keydown', onKey); };
+    },
+    [total, onBack]
+  );
+
+  if (total === 0) {
+    return (
+      <main className="notes-content notes-flashcards">
+        <div className="notes-flashcards-header">
+          <button type="button" className="notes-flashcards-back" onClick={onBack}>
+            ← {t('topbar.backToNotes')}
+          </button>
+        </div>
+        <div className="notes-empty-state">{t('flashcards.empty')}</div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="notes-content notes-flashcards">
+      <div className="notes-flashcards-header">
+        <button type="button" className="notes-flashcards-back" onClick={onBack}>
+          ← {t('topbar.backToNotes')}
+        </button>
+        <span className="notes-flashcards-count">
+          {t('flashcards.position', { n: safePos + 1, m: total, k: knownCount, t: cards.length })}
+        </span>
+        {/* Real progress bar (round-4 audit: a parenthesized number is not a
+            bar). role=progressbar + aria-valuenow keep it accessible; width
+            is a percentage of the full deck (cards.length, not the filtered
+            total, so the bar doesn't jump when entering review-missed mode). */}
+        <div
+          className="notes-flashcards-progressbar"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={cards.length}
+          aria-valuenow={knownCount}
+          aria-label={t('flashcards.progress', { n: knownCount, m: cards.length })}
+        >
+          <div
+            className="notes-flashcards-progressbar-fill"
+            style={{ width: (cards.length ? (knownCount / cards.length) * 100 : 0) + '%' }}
+          />
+        </div>
+        <button type="button" className="notes-flashcards-shuffle" onClick={toggleShuffle}>
+          {order ? t('flashcards.unshuffle') : t('flashcards.shuffle')}
+        </button>
+        <button type="button" className="notes-flashcards-shuffle" onClick={toggleUnknownOnly}>
+          {unknownOnly ? t('flashcards.showAll') : t('flashcards.unknownOnly')}
+        </button>
+      </div>
+
+      {card ? (
+        <button
+          type="button"
+          className={'notes-flashcard' + (flipped ? ' notes-flashcard-flipped' : '')}
+          onClick={function () { setFlipped(function (f) { return !f; }); }}
+          aria-label={t('flashcards.flipHint')}
+        >
+          <div className="notes-flashcard-chapter">{card.chapter}</div>
+          <div className="notes-flashcard-text">{card.front}</div>
+          {flipped ? (
+            <div className="notes-flashcard-answer">
+              <div className="notes-flashcard-label">{t('flashcards.answerLabel')}</div>
+              {card.heading}
+            </div>
+          ) : (
+            <div className="notes-flashcard-hint">{t('flashcards.flipHint')}</div>
+          )}
+        </button>
+      ) : null}
+
+      <div className="notes-flashcards-nav">
+        <button
+          type="button"
+          className="notes-chapter-button"
+          disabled={safePos === 0}
+          onClick={function () { go(-1); }}
+        >
+          ‹ {t('flashcards.prev')}
+        </button>
+        <button
+          type="button"
+          className="notes-flashcard-mark notes-flashcard-mark-unknown"
+          onClick={function () { markAndGo('unknown'); }}
+        >
+          {t('flashcards.markUnknown')}
+        </button>
+        <button
+          type="button"
+          className="notes-flashcard-mark notes-flashcard-mark-known"
+          onClick={function () { markAndGo('known'); }}
+        >
+          {t('flashcards.markKnown')}
+        </button>
+        <button
+          type="button"
+          className="notes-chapter-button"
+          disabled={safePos >= total - 1}
+          onClick={function () { go(1); }}
+        >
+          {t('flashcards.next')} ›
+        </button>
+      </div>
+    </main>
+  );
+}
+
+/** Static helper: chapter name of section i (same logic as the App-level
+ * chapterOfSection but usable inside FlashcardsView without prop drilling). */
+function chapterOfSectionStatic(sections, chapters, sectionIndex) {
+  const chs = Array.isArray(chapters) ? chapters : [];
+  for (let ci = 0; ci < chs.length; ci++) {
+    const g = chs[ci];
+    if (g && Array.isArray(g.section_indices) && g.section_indices.indexOf(sectionIndex) !== -1) {
+      return g.name || '';
+    }
+  }
+  return '';
 }
 
 /* ============================================================
@@ -2142,15 +2668,27 @@ function DarkModeToggle({ darkMode, onToggle }) {
 
 /**
  * Language toggle button: a dropdown to pick the current language (all languages defined in LANGUAGES).
- * Switching → switchUiLang (write localStorage + full page reload); language state stays
- * out of React state — the language is fixed for the page lifetime, avoiding a
- * half-translated UI. The language list is read dynamically from LANGUAGES: newly
- * added languages appear in the dropdown automatically.
+ * Switching → switchUiLang (updates the module-level UI_LANG + localStorage + URL,
+ * then fires the 'notes-lang-change' event that the App subscribes to for an
+ * in-place re-render — no page reload, reading position preserved). The language
+ * list is read dynamically from LANGUAGES: newly added languages appear in the
+ * dropdown automatically.
  */
 function LanguageToggle() {
   const [open, setOpen] = useState(false);
   const langCodes = Object.keys(LANGUAGES);
   const wrapRef = useRef(null);
+  // Re-render when the language changes (the button label follows UI_LANG)
+  const [, setLangTick] = useState(0);
+  useEffect(function () {
+    function onLangChange() {
+      setLangTick(function (p) { return p + 1; });
+    }
+    window.addEventListener('notes-lang-change', onLangChange);
+    return function () {
+      window.removeEventListener('notes-lang-change', onLangChange);
+    };
+  }, []);
 
   // Click outside the menu → collapse the dropdown (standard click-away pattern)
   useEffect(function () {
@@ -2514,7 +3052,7 @@ function CodePlayground() {
                 <div className="notes-run-stdout">{t('run.noOutput')}</div>
               ) : null}
               {runOutput.exit_code != null && runOutput.exit_code !== 0 ? (
-                <div className="notes-run-exit">exit code: {runOutput.exit_code}</div>
+                <div className="notes-run-exit">{t('run.exitCode', { n: runOutput.exit_code })}</div>
               ) : null}
               {runOutput.preview_html ? (
                 <iframe
@@ -2773,7 +3311,13 @@ function ContentArea({
             ‹ {t('page.prev')}
           </button>
           <span className="notes-page-title">
-            {t('page.position', { n: safePage + 1, m: total })}
+            {groups.length > 1
+              ? t('page.positionGlobal', {
+                  chapter: localizeChapterName(currentGroup.name),
+                  n: safePage + 1,
+                  m: total,
+                })
+              : t('page.position', { n: safePage + 1, m: total })}
           </span>
           <button
             type="button"
@@ -3308,6 +3852,20 @@ function App() {
   const [expandedSet, setExpandedSet] = useState(function () {
     return new Set();
   });
+  // Language epoch: switchUiLang bumps the module-level UI_LANG and fires
+  // 'notes-lang-change'; this state change re-renders the whole tree in the
+  // new language in place (no reload → reading position, expansions, and
+  // view state all survive).
+  const [, setLangEpoch] = useState(UI_LANG_EPOCH);
+  useEffect(function () {
+    function onLangChange() {
+      setLangEpoch(UI_LANG_EPOCH);
+    }
+    window.addEventListener('notes-lang-change', onLangChange);
+    return function () {
+      window.removeEventListener('notes-lang-change', onLangChange);
+    };
+  }, []);
   const [dataError, setDataError] = useState('');
   const [searchMessage, setSearchMessage] = useState('');
   // Current chapter index (the right content area renders only that chapter's sections)
@@ -3322,12 +3880,14 @@ function App() {
   // Code playground as a full-page view: opening it replaces the whole notes
   // view (not a panel below); closing returns to the notes. Drafts persist in
   // localStorage either way.
-  const [view, setView] = useState('notes'); // 'notes' | 'playground' | 'search-results'
+  const [view, setView] = useState('notes'); // 'notes' | 'playground' | 'search-results' | 'flashcards'
   // Search results for the results view: {query, hits: [{section_index,
   // section, chapter, hits}]} sorted by hit count desc; null = not searching
   const [searchResults, setSearchResults] = useState(null);
   // Delete-notes request in flight (topbar button shows "deleting…" and blocks re-clicks)
   const [deleting, setDeleting] = useState(false);
+  // Themed delete confirmation dialog open (replaced the native window.confirm)
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   // ── Bootstrap flow: load status + data + search ─────────────
 
@@ -3508,17 +4068,25 @@ function App() {
 
   /**
    * Delete this subject's generated notes (topbar "🗑 delete notes" button):
-   * confirm → DELETE /api/notes → window.location.reload() into the
-   * data-not-ready (setup) branch. Input files are kept on the server side;
-   * regenerating from the same sources is a single click.
+   * themed ConfirmDialog (the native window.confirm froze the page and
+   * ignored dark mode — round-4 audit) → DELETE /api/notes →
+   * window.location.reload() into the data-not-ready (setup) branch. Input
+   * files are kept on the server side; regenerating from the same sources is
+   * a single click.
    */
   function handleDeleteNotes() {
     if (deleting) return;
-    // Destructive action: native confirm as the last guard before the API call
-    // (window.confirm is synchronous, available everywhere, and hard to mis-click through)
-    // eslint-disable-next-line no-alert
-    if (!window.confirm(t('topbar.delete.confirm', { subject: CURRENT_SUBJECT }))) return;
+    setConfirmDelete(true); // open the themed dialog; the API call happens onConfirm
+  }
+
+  /** Confirmed in the dialog → actually call the DELETE endpoint. */
+  function handleDeleteNotesConfirmed() {
+    if (deleting) return;
+    setConfirmDelete(false);
     setDeleting(true);
+    // The notes are going away → their flashcard progress goes with them (the
+    // marks store is keyed by card text; a regeneration makes new cards anyway)
+    safeSetLocalStorage('notes.flashmarks.' + CURRENT_SUBJECT, JSON.stringify({}));
     fetch('/api/notes?subject=' + encodeURIComponent(CURRENT_SUBJECT), {
       method: 'DELETE',
     })
@@ -3678,7 +4246,7 @@ function App() {
           break;
         }
       }
-      return { section_index: si, section: section, chapter: chapterName, hits: entry[1] };
+      return { section_index: si, section: section, chapter: localizeChapterName(chapterName), hits: entry[1] };
     });
 
     // Open the full-page results view (clicking a row navigates; no more
@@ -3800,6 +4368,28 @@ function App() {
             {t('topbar.upload')}
           </button>
         ) : null}
+        {view === 'notes' && phase === PHASE.READY ? (
+          <a
+            className="notes-topbar-upload notes-topbar-export"
+            href={'/api/export/markdown?subject=' + encodeURIComponent(CURRENT_SUBJECT)}
+            download
+            title={t('topbar.export.hint')}
+          >
+            {t('topbar.export')}
+          </a>
+        ) : null}
+        {view === 'notes' && phase === PHASE.READY ? (
+          <button
+            type="button"
+            className="notes-topbar-upload"
+            title={t('topbar.flashcards.hint')}
+            onClick={function () {
+              setView('flashcards');
+            }}
+          >
+            {t('topbar.flashcards')}
+          </button>
+        ) : null}
         {view === 'notes' ? (
           <button
             type="button"
@@ -3825,6 +4415,7 @@ function App() {
             onSearch={handleSearch}
             searchMessage={searchMessage}
             onQueryChange={handleSearchQueryChange}
+            resultsOpen={searchResults !== null}
           />
         </div>
       ) : null}
@@ -3862,10 +4453,32 @@ function App() {
           onOpen={handleOpenSearchResult}
           onBack={handleBackFromSearch}
         />
+      ) : view === 'flashcards' ? (
+        /* Full-page flashcard drill mode (derived from loaded data, no fetch) */
+        <FlashcardsView
+          sections={sections}
+          chapters={data.chapters}
+          onBack={function () {
+            setView('notes');
+          }}
+        />
       ) : (
         /* Full-page playground view: replaces the whole notes layout */
         <CodePlayground />
       )}
+
+      {/* Delete-notes confirmation (themed dialog, replaces native confirm) */}
+      {confirmDelete ? (
+        <ConfirmDialog
+          title={t('topbar.delete.confirmTitle')}
+          message={t('topbar.delete.confirm', { subject: CURRENT_SUBJECT })}
+          yesLabel={t('topbar.delete.confirmYes')}
+          noLabel={t('topbar.delete.confirmNo')}
+          danger
+          onConfirm={handleDeleteNotesConfirmed}
+          onCancel={function () { setConfirmDelete(false); }}
+        />
+      ) : null}
 
       {/* Upload modal: a persistent entry (after generation finishes, SetupPanel reloads the page internally) */}
       {uploadOpen ? (

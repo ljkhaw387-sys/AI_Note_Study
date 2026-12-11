@@ -21,6 +21,3 @@ library/*/output/.file_hash
 # User-uploaded sources — keep out of the repo
 library/*/input/
 
-# Scratch / debugging tools
-_check.jsx
-_verify_ui.py

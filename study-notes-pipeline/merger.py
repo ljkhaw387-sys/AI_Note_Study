@@ -55,10 +55,12 @@ BULLETS_MAX = 8            # maximum number of bullets
 EXAMPLES_MAX = 3           # maximum number of examples
 FORMULAS_MAX = 5           # maximum number of formulas
 SUMMARY_MAX_CHARS = 200    # maximum summary length (overlong text is truncated at a sentence boundary)
-DOC_SUMMARY_MAX_CHARS = 1200  # document_summary limit (overall review summary)
 
 # Sentence-ending characters (mixed Chinese/English, kept consistent with chunker.py)
 _SENTENCE_END_CHARS = "。！？.!?"
+
+# A CJK char right after a sentence ender also opens a new sentence (no space in Chinese)
+_CJK_START_RE = re.compile(r"[一-鿿㐀-䶿]")
 
 # ── Top-level chapter derivation (deterministic, no LLM calls) ─────────
 # Numbering prefix of raw_heading → top-level chapter name mapping:
@@ -108,10 +110,14 @@ def _build_chapters(final_sections: list[dict]) -> list[dict]:
 def _build_document_summary(final_sections: list[dict]) -> str:
     """Deterministically build the whole-document review summary (LLM calls forbidden, in the spirit of §5.6).
 
-    Structure: one "raw_heading: summary" entry per section, joined in order;
-    when the joined text exceeds DOC_SUMMARY_MAX_CHARS it is truncated at the
-    nearest sentence boundary (reusing _truncate_to_sentence_boundary, the
-    same logic as for section summaries).
+    Structure: one "raw_heading: summary" entry per section, joined in order.
+    Every entry is included IN FULL: each section's summary is already capped
+    at SUMMARY_MAX_CHARS by _merge_summary, so the joined text is at most
+    ~N×200 chars — the collapsed view previews only the first lines and the
+    expanded view is a scrollable pre, both of which handle that fine. The old
+    truncation variants each lost information: cutting the tail silently
+    dropped the document's later half, and per-entry budgets chopped lines
+    mid-word into unreadable fragments (13 of 19 lines cut mid-character).
     """
     parts: list[str] = []
     for s in final_sections:
@@ -123,13 +129,7 @@ def _build_document_summary(final_sections: list[dict]) -> str:
             parts.append(f"{heading}：{summary}")
         else:
             parts.append(summary)
-    if not parts:
-        return ""
-    joined = "\n".join(parts)
-    if len(joined) <= DOC_SUMMARY_MAX_CHARS:
-        return joined
-    # Overlong → truncate at the nearest sentence boundary (same truncation strategy as section summaries, deterministic)
-    return _truncate_summary_at_sentence(joined, DOC_SUMMARY_MAX_CHARS)
+    return "\n".join(parts)
 
 
 # ── Internal utility functions ─────────────────────────────────────────
@@ -155,12 +155,18 @@ def _truncate_summary_at_sentence(summary: str, limit: int = SUMMARY_MAX_CHARS) 
     if len(summary) <= limit:
         return summary
 
-    # Find the last sentence boundary within [0, limit] (an end character followed by whitespace or end of string)
+    # Find the last sentence boundary within [0, limit] (an end character followed
+    # by whitespace, end of string, or the START of a new CJK sentence — Chinese
+    # prose has no space after 。！？, so requiring whitespace here made every
+    # overlong Chinese summary fall through to a mid-sentence hard cut, the
+    # "2.9 Discussion conclusion cut off mid-sentence" bug)
     cut = limit
     for i in range(limit):
         ch = summary[i]
         if ch in _SENTENCE_END_CHARS and (
-            i + 1 >= len(summary) or summary[i + 1].isspace()
+            i + 1 >= len(summary)
+            or summary[i + 1].isspace()
+            or _CJK_START_RE.match(summary[i + 1])
         ):
             cut = i + 1
 
@@ -231,6 +237,72 @@ def _merge_code_blocks(block_lists: list[list[dict]]) -> list[dict]:
             if key not in merged:
                 merged[key] = {"language": language, "code": code}
     return list(merged.values())
+
+
+def _normalize_ws(text: str) -> str:
+    """Collapse all whitespace runs to single spaces (for lenient substring match)."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _verify_code_blocks(
+    code_blocks: list[dict], chunk_text: str, section_heading: str
+) -> list[dict]:
+    """Deterministic fidelity check (zero LLM cost): code_blocks[].code must be
+    a substring of the source chunk text (whitespace-normalized, since the
+    PDF parser may reflow line breaks). A block that fails the check is
+    flagged with a note instead of being silently trusted — the LLM was
+    instructed to transcribe code verbatim, and a mismatch means it rewrote
+    or hallucinated the code. Flagged blocks are KEPT (the student can compare
+    with the note) — dropping data silently is worse than showing a warning.
+    """
+    if not code_blocks:
+        return code_blocks
+    haystack = _normalize_ws(chunk_text)
+    verified = []
+    for blk in code_blocks:
+        code = str(blk.get("code", "") or "")
+        if code and _normalize_ws(code) in haystack:
+            verified.append(blk)
+            continue
+        logger.warning(
+            "section %r: code block (lang %r) is NOT a verbatim substring of the "
+            "source chunk — LLM may have rewritten or hallucinated it; keeping it "
+            "with a fidelity flag",
+            section_heading,
+            blk.get("language", ""),
+        )
+        flagged = dict(blk)
+        flagged["unverified"] = True
+        verified.append(flagged)
+    return verified
+
+
+def _verify_formulas(formulas: list[str], section_heading: str) -> list[str]:
+    """Structural sanity check (zero LLM cost): formulas must be pure LaTeX —
+    no $$ / \\[ \\] delimiters (they would render as literal text) and braces
+    must balance. Malformed entries are dropped (a broken formula renders as
+    garbage in KaTeX; a missing one costs less than a wrong one).
+    """
+    kept = []
+    for f in formulas:
+        text = str(f)
+        if "$$" in text or "\\[" in text or "\\]" in text:
+            logger.warning(
+                "section %r: formula rejected (contains forbidden $$ or \\[ \\] "
+                "delimiters): %s",
+                section_heading,
+                text[:60],
+            )
+            continue
+        if text.count("{") != text.count("}"):
+            logger.warning(
+                "section %r: formula rejected (unbalanced braces): %s",
+                section_heading,
+                text[:60],
+            )
+            continue
+        kept.append(text)
+    return kept
 
 
 def _cap_list(items: list[str], limit: int, field_name: str, section_heading: str) -> list[str]:
@@ -333,8 +405,10 @@ def merge_chunk_results(
         image_lists: list[list[dict]] = []
         code_block_lists: list[list[dict]] = []
         raw_headings: list[str] = []
+        entry_chunk_ids: list[int] = []
 
         for chunk_id, _chunk_source, section in entries:
+            entry_chunk_ids.append(chunk_id)
             summaries.append(str(section.get("summary", "") or ""))
             bullets.extend(
                 str(b) for b in (section.get("bullets", []) or [])
@@ -368,6 +442,12 @@ def merge_chunk_results(
         # Merge images / code_blocks (exact-match dedup, keep first appearance)
         merged_images = _merge_images(image_lists)
         merged_code_blocks = _merge_code_blocks(code_block_lists)
+        # The concatenated raw text of the chunks this section came from (the
+        # fidelity check's haystack — code must appear verbatim in here)
+        combined_chunk_text = " ".join(
+            str(chunk_meta[cid]["text"]) if cid in chunk_meta and chunk_meta[cid].get("text") is not None else ""
+            for cid in entry_chunk_ids
+        )
 
         # raw_heading: keep the first source's original heading (original case and punctuation preserved, §5.5)
         raw_heading = raw_headings[0] if raw_headings else ""
@@ -401,6 +481,14 @@ def merge_chunk_results(
         merged_bullets = _cap_list(merged_bullets, BULLETS_MAX, "bullets", heading)
         merged_examples = _cap_list(merged_examples, EXAMPLES_MAX, "examples", heading)
         merged_formulas = _cap_list(merged_formulas, FORMULAS_MAX, "formulas", heading)
+
+        # Deterministic fidelity checks (zero LLM cost):
+        # - code blocks must be verbatim substrings of the source chunk text
+        # - formulas must be structurally valid pure LaTeX
+        merged_code_blocks = _verify_code_blocks(
+            merged_code_blocks, combined_chunk_text, heading
+        )
+        merged_formulas = _verify_formulas(merged_formulas, heading)
 
         final_sections.append(
             {

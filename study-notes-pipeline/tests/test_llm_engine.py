@@ -336,6 +336,33 @@ def test_generate_json_auto_repair_recovers(monkeypatch, tmp_path):
     assert len(recorder.calls) == 1   # auto repair 成功，无需第二次调用
 
 
+def test_degraded_result_invalidates_cache(monkeypatch, tmp_path):
+    """降级（③/④）后的结果不得残留在缓存：下一次运行必须重新请求 LLM，
+    而不是把降级响应当成健康 cache hit 重放（第4轮审计发现）。"""
+    engine = make_engine(tmp_path)
+    # 每次会话都是 2 次调用（原始 + 降级内部重试），两次会话共 4 次预设
+    recorder = CallRecorder([
+        _bad_json_body("not json at all"),
+        _bad_json_body("still not json"),
+        _bad_json_body("session2 original call"),
+        _bad_json_body("session2 degradation retry"),
+    ])
+    patch_request(monkeypatch, engine, recorder)
+
+    r1 = asyncio.run(engine.generate_json("p", "s", schema=ChunkOutputSchema))
+    assert r1.get("degraded") is True
+    # 第一次会话产生的缓存条目（原始 + 降级重试）都应被清除
+    assert list((tmp_path / "cache").glob("*.json")) == []
+
+    r2 = asyncio.run(engine.generate_json("p", "s", schema=ChunkOutputSchema))
+    assert r2.get("degraded") is True
+    # 若缓存未被清除，第二次会话的第 1 次调用就是 cache hit，
+    # 总调用数会停在 2；正确行为是重新走完整的原始+降级重试
+    assert len(recorder.calls) == 4, (
+        f"降级结果疑似被缓存：4 次调用只发生 {len(recorder.calls)} 次"
+    )
+
+
 def test_create_llm_engine_invalid_provider_exits(monkeypatch):
     """LLM_PROVIDER 未设置/非法 → sys.exit(2)（禁止 silent fallback）。"""
     for bad in (None, "invalid", "openai_"):

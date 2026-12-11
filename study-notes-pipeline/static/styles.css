@@ -42,12 +42,30 @@
   --notes-input-bg: #ffffff;
   --notes-input-border: #cbd5e1;
 
-  /* Code blocks / formula fallback: constant dark background.
-   * prism-tomorrow is a dark theme whose token colors (near-white /
-   * bright green / bright yellow) are unreadable on a light background,
-   * so the code display surface uses a dark background even in light mode */
-  --notes-code-bg: #2d2d2d;
-  --notes-code-text: #cccccc;
+  /* Code blocks / formula fallback: light surface in light mode, with a
+   * custom light Prism token palette below (One-Light-inspired). Previously
+   * the surface was forced dark to suit prism-tomorrow's token colors; with
+   * our own token colors defined for both modes, the code block now follows
+   * the UI theme like every other surface (user request: light mode should
+   * not show a jarring black slab). */
+  --notes-code-bg: #f6f8fa;
+  --notes-code-text: #383a42;
+
+  /* Prism token palette (light) — mapped 1:1 by the .token rules below.
+   * Contrast measured on #f6f8fa (WCAG relative luminance): comment #57606a
+   * ≈6.0:1, operator #02699c ≈4.6:1, number #995800 ≈4.8:1 — all clear the
+   * 4.5:1 AA bar for normal text (live-measured; the earlier #a0a1a7 comment
+   * was ≈2.4:1 and #6e7781 ≈4.27:1, both failing). */
+  --tok-comment: #57606a;
+  --tok-punctuation: #383a42;
+  --tok-tag: #c73e34;
+  --tok-attr-name: #7a5301;
+  --tok-func: #2b61d6;
+  --tok-number-bool: #995800;
+  --tok-class-const: #9c6d00;
+  --tok-keyword: #9527b0;
+  --tok-string: #3f8b37;
+  --tok-operator: #02699c;
 
   /* Inline code / non-highlighted monospace text (formula fallback,
    * error details): follows the light/dark theme */
@@ -83,6 +101,20 @@
 
   --notes-code-bg: #1b2432;
   --notes-code-text: #e2e8f0;
+
+  /* Prism token palette (dark) — matches prism-tomorrow's hues, which stay
+   * readable on the dark surface; the variables let the same .token rules
+   * serve both modes without a second rule set */
+  --tok-comment: #999999;
+  --tok-punctuation: #cccccc;
+  --tok-tag: #e2777a;
+  --tok-attr-name: #e2777a;
+  --tok-func: #6196cc;
+  --tok-number-bool: #f08d49;
+  --tok-class-const: #f8c555;
+  --tok-keyword: #cc99cd;
+  --tok-string: #7ec699;
+  --tok-operator: #67cdcc;
 
   --notes-mono-bg: #0b1324;
   --notes-mono-text: #cbd5e1;
@@ -261,6 +293,18 @@ body {
 
 .notes-topbar-upload:hover {
   filter: brightness(0.96);
+}
+
+/* Topbar export link: rendered as an <a download> (no JS fetch — the browser
+ * streams the file directly); restyled to sit on the button baseline so it is
+ * indistinguishable from the neighboring buttons */
+.notes-topbar-export {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
+  white-space: nowrap;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* Topbar "delete notes" button: destructive styling (red-tinted outline) */
@@ -1392,17 +1436,6 @@ body {
   cursor: not-allowed;
 }
 
-.notes-playground-close {
-  min-height: 34px;
-  width: 34px;
-  border-radius: 10px;
-  border: 1px solid var(--notes-border-strong);
-  background: var(--notes-card-bg);
-  color: var(--notes-text);
-  font-size: 1.1rem;
-  cursor: pointer;
-}
-
 /* Overlaid editor container: two layers absolutely positioned on top of each other */
 .notes-playground-editor {
   position: relative;
@@ -1412,7 +1445,8 @@ body {
   min-height: 220px;
 }
 
-/* Visual layer (Prism highlighting, constant dark background consistent with code blocks) */
+/* Visual layer (Prism highlighting; background follows the UI theme, matching
+ * the code-block surface, token colors from the --tok-* palette above) */
 .notes-playground-highlight {
   position: absolute;
   inset: 0;
@@ -1539,6 +1573,278 @@ body {
   cursor: not-allowed;
 }
 
+/* ============================================================
+ * 6d. Flashcards view — full-page card drill mode
+ * ============================================================ */
+.notes-flashcards {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  max-width: 760px; /* cards read best at a reading width, not full width */
+  margin: 0 auto;
+  min-height: 0;
+}
+
+.notes-flashcards-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.notes-flashcards-back {
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--notes-border-strong);
+  background: var(--notes-card-bg);
+  color: var(--notes-text);
+  font-size: 0.875rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.notes-flashcards-back:hover {
+  border-color: var(--notes-accent);
+}
+
+.notes-flashcards-count {
+  font-size: 0.875rem;
+  color: var(--notes-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.notes-flashcards-progress {
+  margin-left: 6px;
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+}
+
+/* Known-card progress bar (the count text alone read as "not a bar") */
+.notes-flashcards-progressbar {
+  flex: 1 1 120px;
+  min-width: 90px;
+  max-width: 220px;
+  height: 8px;
+  margin: 0 4px;
+  border-radius: 999px;
+  background: var(--notes-border-strong);
+  overflow: hidden;
+  align-self: center;
+}
+
+.notes-flashcards-progressbar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--notes-accent);
+  transition: width 0.25s ease;
+}
+
+/* ── ConfirmDialog (themed confirmation replacing the native confirm) ── */
+
+.notes-confirm-dialog {
+  position: relative;
+  width: 100%;
+  max-width: 420px;
+  margin: 16px;
+  padding: 26px 28px 22px;
+  border-radius: 16px;
+  border: 1px solid var(--notes-border);
+  background: var(--notes-card-bg);
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.25);
+  animation: notes-modal-pop 0.18s ease-out;
+  cursor: default;
+}
+
+.notes-confirm-title {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--notes-text);
+}
+
+.notes-confirm-message {
+  margin: 0 0 6px;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--notes-text-secondary);
+}
+
+.notes-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.notes-confirm-cancel,
+.notes-confirm-yes {
+  min-height: 38px;
+  padding: 0 18px;
+  border-radius: 10px;
+  font-size: 0.875rem;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.notes-confirm-cancel {
+  border: 1px solid var(--notes-border-strong);
+  background: var(--notes-card-bg);
+  color: var(--notes-text);
+}
+
+.notes-confirm-cancel:hover {
+  border-color: var(--notes-accent);
+}
+
+.notes-confirm-yes {
+  border: 1px solid var(--notes-accent);
+  background: var(--notes-accent);
+  color: #fff;
+  font-weight: 600;
+}
+
+.notes-confirm-yes:hover {
+  filter: brightness(1.08);
+}
+
+.notes-confirm-danger {
+  background: var(--notes-danger, #c0392b);
+  border-color: var(--notes-danger, #c0392b);
+}
+
+/* The lightbox-style × button sits INSIDE the card (unlike the image lightbox,
+   which floats it outside the image edge) */
+.notes-confirm-dialog .notes-lightbox-close {
+  top: 10px;
+  right: 10px;
+  background: var(--notes-card-bg);
+  color: var(--notes-text-secondary);
+  box-shadow: none;
+}
+
+/* Fidelity flag on code blocks the merger could not verify against the source */
+.notes-code-unverified {
+  font-size: 0.75rem;
+  color: var(--notes-danger, #c0392b);
+  white-space: nowrap;
+}
+
+.notes-flashcards-shuffle {
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--notes-border-strong);
+  background: var(--notes-card-bg);
+  color: var(--notes-text);
+  font-size: 0.875rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.notes-flashcards-shuffle:hover {
+  border-color: var(--notes-accent);
+}
+
+/* The card itself: a large clickable surface (the whole card flips).
+   max-height + overflow keeps a very long bullet from pushing the nav bar
+   below the fold (audit finding). */
+.notes-flashcard {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  min-height: 280px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 28px 32px;
+  border-radius: 14px;
+  border: 1px solid var(--notes-border);
+  background: var(--notes-card-bg);
+  cursor: pointer;
+  text-align: center;
+  transition: border-color 0.15s ease;
+}
+
+.notes-flashcard:hover {
+  border-color: var(--notes-accent);
+}
+
+.notes-flashcard:focus-visible {
+  outline: 2px solid var(--notes-accent);
+  outline-offset: 2px;
+}
+
+.notes-flashcard-chapter {
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  letter-spacing: 0.04em;
+}
+
+.notes-flashcard-text {
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  color: var(--notes-text);
+}
+
+.notes-flashcard-answer {
+  font-size: 1.0625rem;
+  line-height: 1.65;
+  color: var(--notes-accent);
+  font-weight: 600;
+}
+
+.notes-flashcard-label {
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+  margin-bottom: 4px;
+  font-weight: 400;
+}
+
+.notes-flashcard-hint {
+  font-size: 0.75rem;
+  color: var(--notes-text-secondary);
+}
+
+.notes-flashcards-nav {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Self-assessment marks: ✓ known (accent) / ✗ unknown (muted warning) */
+.notes-flashcard-mark {
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--notes-border-strong);
+  background: var(--notes-card-bg);
+  font-size: 0.875rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.notes-flashcard-mark:hover {
+  border-color: var(--notes-accent);
+}
+
+.notes-flashcard-mark-known {
+  color: var(--notes-accent);
+  font-weight: 600;
+}
+
+.notes-flashcard-mark-unknown {
+  color: var(--notes-danger, #c0392b);
+  font-weight: 600;
+}
+
 /* Restart button in the bottom page-nav bar (pushed to the right edge) */
 .notes-chapter-restart {
   margin-left: auto;
@@ -1614,17 +1920,108 @@ body {
   tab-size: 4;
 }
 
-/* Prism token color baseline: prism-tomorrow is a dark theme (token
- * colors are near-white/bright green/bright yellow); the code background
- * is a constant dark value supplied by --notes-code-bg (the variable is
- * dark in both light and dark themes), guaranteeing the token colors
- * are always readable. This rule also overrides prism-tomorrow's default
- * color/font for code[class*="language-"] (styles.css loads after the
- * Prism theme CSS, so the latter wins at equal specificity) */
+/* Prism token color baseline: prism-tomorrow is a dark-only theme; since the
+ * code surface now follows the UI theme (light in light mode), we define a
+ * complete token palette via the --tok-* variables (light values in :root,
+ * prism-tomorrow hues under .dark). These rules load after the Prism theme
+ * CSS and override its colors at equal specificity, so highlighting stays
+ * readable in both modes. */
 .notes-code-pre code {
   color: var(--notes-code-text);
   background: transparent;
   font-family: inherit;
+}
+
+/* Prism token colors (both the notes code blocks and the playground
+ * highlight layer, which reuses .notes-playground-highlight) */
+.notes-code-pre .token.comment,
+.notes-code-pre .token.prolog,
+.notes-code-pre .token.doctype,
+.notes-code-pre .token.cdata,
+.notes-playground-highlight .token.comment,
+.notes-playground-highlight .token.prolog,
+.notes-playground-highlight .token.doctype,
+.notes-playground-highlight .token.cdata {
+  color: var(--tok-comment);
+  font-style: italic;
+}
+.notes-code-pre .token.punctuation,
+.notes-playground-highlight .token.punctuation {
+  color: var(--tok-punctuation);
+}
+.notes-code-pre .token.tag,
+.notes-code-pre .token.deleted,
+.notes-code-pre .token.namespace,
+.notes-playground-highlight .token.tag,
+.notes-playground-highlight .token.deleted,
+.notes-playground-highlight .token.namespace {
+  color: var(--tok-tag);
+}
+.notes-code-pre .token.attr-name,
+.notes-playground-highlight .token.attr-name {
+  color: var(--tok-attr-name);
+}
+.notes-code-pre .token.function,
+.notes-code-pre .token.function-name,
+.notes-playground-highlight .token.function,
+.notes-playground-highlight .token.function-name {
+  color: var(--tok-func);
+}
+.notes-code-pre .token.boolean,
+.notes-code-pre .token.number,
+.notes-playground-highlight .token.boolean,
+.notes-playground-highlight .token.number {
+  color: var(--tok-number-bool);
+}
+.notes-code-pre .token.class-name,
+.notes-code-pre .token.constant,
+.notes-code-pre .token.property,
+.notes-code-pre .token.symbol,
+.notes-playground-highlight .token.class-name,
+.notes-playground-highlight .token.constant,
+.notes-playground-highlight .token.property,
+.notes-playground-highlight .token.symbol {
+  color: var(--tok-class-const);
+}
+.notes-code-pre .token.keyword,
+.notes-code-pre .token.atrule,
+.notes-code-pre .token.builtin,
+.notes-code-pre .token.important,
+.notes-code-pre .token.selector,
+.notes-playground-highlight .token.keyword,
+.notes-playground-highlight .token.atrule,
+.notes-playground-highlight .token.builtin,
+.notes-playground-highlight .token.important,
+.notes-playground-highlight .token.selector {
+  color: var(--tok-keyword);
+}
+.notes-code-pre .token.string,
+.notes-code-pre .token.char,
+.notes-code-pre .token.attr-value,
+.notes-code-pre .token.regex,
+.notes-code-pre .token.variable,
+.notes-playground-highlight .token.string,
+.notes-playground-highlight .token.char,
+.notes-playground-highlight .token.attr-value,
+.notes-playground-highlight .token.regex,
+.notes-playground-highlight .token.variable {
+  color: var(--tok-string);
+}
+.notes-code-pre .token.operator,
+.notes-code-pre .token.entity,
+.notes-code-pre .token.url,
+.notes-playground-highlight .token.operator,
+.notes-playground-highlight .token.entity,
+.notes-playground-highlight .token.url {
+  color: var(--tok-operator);
+}
+.notes-code-pre .token.bold,
+.notes-playground-highlight .token.bold {
+  font-weight: 600;
+}
+.notes-code-pre .token.italic,
+.notes-playground-highlight .token.italic {
+  font-style: italic;
 }
 
 /* ============================================================

@@ -16,7 +16,10 @@ Design highlights (per SPEC §5.4):
   a valid all-zero-values dict
   (this degradation flow is isolated from the global HTTP retry rules; they never conflict)
 
-All LLM requests: temperature=0 (default), guaranteeing deterministic output.
+All LLM requests: temperature=0 (default), guaranteeing deterministic output —
+except reasoning models (gpt-5/o-series, thinking Claude, Gemini 2.5+), where
+the payload omits temperature entirely (those models reject non-default values
+with a non-retryable HTTP 400; see each engine's REASONING_MODEL_PREFIXES).
 """
 
 from __future__ import annotations
@@ -55,9 +58,12 @@ REQUEST_TIMEOUT_SECONDS = 120
 
 # ── Provider default models (SPEC §5.4) ───────────────────────────
 DEFAULT_MODELS = {
-    "openai": "gpt-4o-mini",
-    "anthropic": "claude-3-5-haiku-20241022",
-    "gemini": "gemini-1.5-flash",
+    # Strongest reasoning model per provider (notes quality is the product;
+    # the user explicitly wants maximum reasoning capability on every call —
+    # cost-tier models are opt-in via LLM_MODEL_NAME, not the default)
+    "openai": "gpt-5",
+    "anthropic": "claude-sonnet-5-5",
+    "gemini": "gemini-2.5-pro",
 }
 
 
@@ -379,6 +385,22 @@ class LLMEngine:
         except OSError as e:
             logger.warning("Failed to write cache: %s (ignored, continuing main flow)", e)
 
+    def _cache_invalidate(self, key: str) -> None:
+        """Delete a cache entry (used when generate_json degrades).
+
+        Rationale (round-4 audit): a response that could only be salvaged by
+        the partial-parse/zero-fill fallback is NOT a good response, yet its
+        raw text was already cached by generate(). Without invalidation the
+        next run hits the cache and skips the degradation flow entirely —
+        the degraded marker disappears and the incomplete notes look healthy.
+        Deleting the entry makes the next run retry the LLM honestly.
+        Failures only log and never affect the main flow.
+        """
+        try:
+            (self.cache_dir / f"{key}.json").unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Failed to invalidate degraded cache entry: %s (ignored)", e)
+
     # ── Public API ────────────────────────────────────────────────
 
     async def generate(
@@ -387,10 +409,19 @@ class LLMEngine:
         system: str,
         temperature: float = 0,
         max_tokens: int = 2048,
+        _cache_key_out: Optional[list] = None,
     ) -> str:
         """Generate text. A cache hit returns directly (no HTTP); a miss goes
-        through retry and is then written to the cache."""
+        through retry and is then written to the cache.
+
+        _cache_key_out: an optional one-element list the caller can pass to
+        receive this call's cache key (generate_json uses it to invalidate
+        the entry when the response only survives via degradation). Internal
+        plumbing — regular callers ignore it.
+        """
         key = _cache_key(self.PROVIDER, self.model, system, prompt)
+        if _cache_key_out is not None:
+            _cache_key_out.append(key)
         cached = self._cache_read(key)
         if cached is not None:
             return cached
@@ -420,9 +451,22 @@ class LLMEngine:
           fields with their type's zero value)
         ④ everything fails → return a valid all-zero-values schema dict; the
           workflow continues — never crash
+
+        Any dict returned via ③/④ carries ``degraded: True`` so the caller can
+        surface partial/empty results instead of silently merging them as if
+        the LLM had actually produced them.
         """
+        # Cache keys of every LLM call this method made — invalidated when the
+        # response only survives via ③/④ degradation (the raw text stays in the
+        # cache otherwise and the next run replays the bad output as a healthy
+        # cache hit, hiding the degraded marker — round-4 audit finding)
+        call_keys: list[str] = []
+
         # First call (internally includes HTTP-layer retry + cache)
-        raw = await self.generate(prompt, system, temperature=0, max_tokens=max_tokens)
+        raw = await self.generate(
+            prompt, system, temperature=0, max_tokens=max_tokens,
+            _cache_key_out=call_keys,
+        )
 
         parsed = _auto_repair_json(raw)
         if parsed is not None:
@@ -433,17 +477,23 @@ class LLMEngine:
                 logger.warning("JSON parsed but schema validation failed, entering partial parse")
 
         # ② Still no parseable JSON after auto repair → 1 extra LLM call
+        # This retry uses a DIFFERENT prompt (with the repair instruction appended),
+        # so it writes its own cache entry and can never alias the original
+        # prompt's cache slot.
         if parsed is None:
             repair_prompt = (
                 prompt
                 + "\n\n---\n[IMPORTANT] The previous output was not valid JSON or "
                 "could not be parsed. Please output again, strictly as valid JSON, "
                 "with no leading text, explanatory text, or Markdown code fence "
-                "markers."
+                "markers. "
+                "The content requirements are unchanged: transcribe every formula, "
+                "value, and code fragment with complete precision."
             )
             logger.warning("auto repair failed, running 1 degradation retry (not counted toward global MAX_RETRIES)")
             raw2 = await self.generate(
-                repair_prompt, system, temperature=0, max_tokens=max_tokens
+                repair_prompt, system, temperature=0, max_tokens=max_tokens,
+                _cache_key_out=call_keys,
             )
             parsed = _auto_repair_json(raw2)
             if parsed is not None:
@@ -455,12 +505,23 @@ class LLMEngine:
         # ③ partial parse: validate field by field
         partial = _partial_validate(schema, parsed if isinstance(parsed, dict) else {})
         try:
-            return schema.model_validate(partial).model_dump()
+            result = schema.model_validate(partial).model_dump()
         except ValidationError:
             # ④ everything failed → return a valid all-zero-values dict
             logger.warning("partial parse still failed, returning an all-zero-values schema dict")
             zeros = {name: _zero_value(f.annotation) for name, f in schema.model_fields.items()}
-            return schema.model_validate(zeros).model_dump()
+            result = schema.model_validate(zeros).model_dump()
+        result["degraded"] = True
+        # The salvaged response must not masquerade as a healthy cache hit on
+        # the next run: drop every cache entry this call produced
+        for k in call_keys:
+            self._cache_invalidate(k)
+        logger.warning(
+            "generate_json degraded for schema %s (fields may be zero-filled); "
+            "caller should treat this result as partial",
+            schema.__name__,
+        )
+        return result
 
 
 class OpenAIEngine(LLMEngine):
@@ -472,6 +533,16 @@ class OpenAIEngine(LLMEngine):
     # when OPENAI_BASE_URL is set it takes precedence over the official endpoint
     # (a trailing /v1/chat/completions is appended automatically)
     BASE_URL_ENV = "OPENAI_BASE_URL"
+
+    # Reasoning models (gpt-5 / o-series / gpt-oss) reject the legacy
+    # max_tokens parameter AND any temperature other than the default 1,
+    # each with a non-retryable HTTP 400 — the payload must adapt instead
+    # of failing the call
+    REASONING_MODEL_PREFIXES = ("gpt-5", "o1", "o3", "o4", "gpt-oss")
+
+    def _is_reasoning_model(self) -> bool:
+        name = (self.model or "").lower()
+        return name.startswith(self.REASONING_MODEL_PREFIXES)
 
     def _build_request(
         self, prompt: str, system: str, temperature: float, max_tokens: int
@@ -486,9 +557,12 @@ class OpenAIEngine(LLMEngine):
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
             ],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
         }
+        if self._is_reasoning_model():
+            payload["max_completion_tokens"] = max_tokens
+        else:
+            payload["temperature"] = temperature
+            payload["max_tokens"] = max_tokens
         return self._resolve_url("chat/completions"), headers, payload
 
     def _resolve_url(self, path: str) -> str:
@@ -531,6 +605,18 @@ class AnthropicEngine(LLMEngine):
     # over the official endpoint (a trailing /v1/messages is appended automatically)
     BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 
+    # Thinking-capable Claude models reject temperature other than 1 when
+    # extended thinking is on, same class of non-retryable 400 as OpenAI's
+    # reasoning models — omit it rather than fail the call
+    REASONING_MODEL_PREFIXES = (
+        "claude-opus-4", "claude-sonnet-4", "claude-haiku-4",
+        "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+    )
+
+    def _is_reasoning_model(self) -> bool:
+        name = (self.model or "").lower()
+        return name.startswith(self.REASONING_MODEL_PREFIXES)
+
     def _build_request(
         self, prompt: str, system: str, temperature: float, max_tokens: int
     ) -> tuple[str, dict, dict]:
@@ -543,9 +629,10 @@ class AnthropicEngine(LLMEngine):
             "model": self.model,
             "system": system,
             "messages": [{"role": "user", "content": prompt}],
-            "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if not self._is_reasoning_model():
+            payload["temperature"] = temperature
         return self._resolve_url("messages"), headers, payload
 
     def _resolve_url(self, path: str) -> str:
@@ -596,13 +683,16 @@ class GeminiEngine(LLMEngine):
             "x-goog-api-key": self.api_key,
             "Content-Type": "application/json",
         }
+        generation_config: dict = {"maxOutputTokens": max_tokens}
+        # Gemini 2.5-class models (thinking) ignore/reject non-default
+        # temperature — align with the other providers' reasoning guards
+        name = (self.model or "").lower()
+        if not name.startswith(("gemini-2.5", "gemini-3")):
+            generation_config["temperature"] = temperature
         payload = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
-            },
+            "generationConfig": generation_config,
         }
         return url, headers, payload
 

@@ -44,7 +44,6 @@ import logging
 import re
 
 # ── Constants (§5.3 chunk rules) ──────────────────────────────
-CHUNK_TARGET_MIN = 12000          # target size lower bound (chars)
 CHUNK_TARGET_MAX = 20000          # target size upper bound (chars)
 OVERLAP_SOFT_TARGET = 500         # overlap soft target (chars)
 OVERLAP_HARD_LIMIT = 2000         # overlap hard limit (chars); truncate + WARNING when exceeded

@@ -43,6 +43,13 @@
     src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/prism.min.js"></script>
   <script
     src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-markup.min.js"></script>
+  <!-- markup-templating: REQUIRED dependency of prism-php (its before/after-
+       tokenize hooks call Prism.languages["markup-templating"] on EVERY
+       highlight call, not just PHP; without this pack every Prism.highlight()
+       throws "tokenizePlaceholders of undefined" and all code blocks fall
+       back to plain text — the syntax-highlighting outage this fixed) -->
+  <script
+    src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-markup-templating.min.js"></script>
   <script
     src="https://cdn.jsdelivr.net/npm/prismjs@1.29.0/components/prism-python.min.js"></script>
   <script

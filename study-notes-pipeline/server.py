@@ -35,6 +35,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote as _url_quote
 
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -67,16 +68,20 @@ def _subject_output(subject: str) -> Path:
     return LIBRARY_ROOT / subject / "output"
 
 
-def _current_subject() -> str:
-    """Read the subject name from request query/body (default "default"; invalid values fall back to default)."""
+def _current_subject_strict() -> tuple[str, str | None]:
+    """Read the subject name from request query/body. Unset → ("default", None).
+    An explicitly supplied INVALID subject is an error (returning wrong-subject
+    content silently would mislead the user). Returns (subject, error_message)."""
     subject = (request.args.get("subject") or "").strip()
     if not subject:
         payload = request.get_json(silent=True)
         if isinstance(payload, dict):
             subject = str(payload.get("subject", "")).strip()
+    if not subject:
+        return DEFAULT_SUBJECT, None
     if _valid_subject(subject):
-        return subject
-    return DEFAULT_SUBJECT
+        return subject, None
+    return subject, "invalid subject name (letters/digits/underscore/hyphen/CJK only, ≤64 chars)"
 
 app = Flask(__name__)  # static files served by explicit routes; Flask's default static route is disabled
 
@@ -121,6 +126,24 @@ def add_cors_headers(response):
     return response
 
 
+# JSON error handlers: Flask's default HTML error pages are forbidden anywhere
+# in this API (probe finding: unknown routes / wrong methods previously served
+# the default HTML 404/405 page, violating the "no HTML error pages" contract)
+@app.errorhandler(404)
+def _json_404(_e):
+    return jsonify({"error": "not found", "path": request.path}), 404
+
+
+@app.errorhandler(405)
+def _json_405(_e):
+    return jsonify({"error": "method not allowed", "path": request.path, "method": request.method}), 405
+
+
+@app.errorhandler(500)
+def _json_500(e):
+    return jsonify({"error": "internal server error", "detail": str(e)}), 500
+
+
 # ============================================================
 # Routes (§7)
 # ============================================================
@@ -144,7 +167,9 @@ def serve_static(filename):
 @app.route("/api/data")
 def serve_data():
     """GET /api/data[?subject=] → library/<subject>/output/data.json."""
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     data_path = _subject_output(subject) / "data.json"
     if not data_path.exists():
         return jsonify({"error": "data.json not found; run python main.py first"}), 404
@@ -158,10 +183,140 @@ def serve_data():
         return jsonify({"error": f"failed to read data.json: {e}"}), 500
 
 
+@app.route("/api/export/markdown")
+def export_markdown():
+    """GET /api/export/markdown[?subject=] → the full notes as a Markdown file download.
+
+    Converts data.json sections → GitHub-flavored Markdown:
+    title → H1, chapters → H2 groups, sections → H3 with summary / bullets /
+    examples / formulas ($$…$$, the MathJax/KaTeX convention) / code blocks.
+    Image descriptions are included (the images themselves are referenced by
+    their output path so an export stays a text artifact).
+    Missing/corrupt data.json → 404/500 like /api/data. An explicitly invalid
+    subject → 400 (silently exporting the wrong subject would mislead the user).
+    """
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
+    data_path = _subject_output(subject) / "data.json"
+    if not data_path.exists():
+        return jsonify({"error": "data.json not found; run python main.py first"}), 404
+    try:
+        with open(data_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        return jsonify({"error": f"failed to read data.json: {e}"}), 500
+
+    lines: list[str] = []
+    lines.append(f"# {data.get('title', subject)}")
+    if data.get("document_summary"):
+        lines.append("")
+        # The pipeline joins per-section summaries into one concatenated string
+        # ("Heading：summary" repeated). Split on the heading boundary — a
+        # Latin/digit heading immediately followed by the CJK colon — so each
+        # section's summary becomes its own list line (splitting on sentence
+        # punctuation alone would shred version numbers like "3.14.6").
+        summary = str(data["document_summary"])
+        # The pipeline concatenates "Heading：summary" runs with no separator.
+        # A new run begins right after a sentence ender (。) when the text
+        # between it and the next "：" looks like a heading (short, no inner
+        # sentence enders) — so each section becomes one "- Heading：summary"
+        # line. Version numbers like "3.14.6" survive: the rule only cuts at
+        # heading boundaries, never at inner punctuation.
+        rest = summary.strip()
+        cuts = [0]
+        for m in re.finditer(r"[。！？]", rest):
+            after = m.end()
+            nxt = rest.find("：", after)
+            if nxt == -1:
+                continue
+            candidate = rest[after:nxt]
+            if candidate and len(candidate) < 80 and not re.search(r"[。！？]", candidate):
+                cuts.append(after)
+        cuts = sorted(set(cuts))
+        for i in range(len(cuts)):
+            end = cuts[i + 1] if i + 1 < len(cuts) else len(rest)
+            part = rest[cuts[i] : end].strip()
+            if part:
+                lines.append(f"- {part}")
+    lines.append("")
+
+    sections = data.get("sections") or []
+    chapters = data.get("chapters") or [
+        {"name": "", "section_indices": list(range(len(sections)))}
+    ]
+    for ch in chapters:
+        name = ch.get("name") or ""
+        indices = ch.get("section_indices") or []
+        if name:
+            lines.append(f"## {name}")
+            lines.append("")
+        for si in indices:
+            if not isinstance(si, int) or not (0 <= si < len(sections)):
+                continue
+            s = sections[si]
+            lines.append(f"### {s.get('raw_heading', '')}")
+            lines.append("")
+            if s.get("summary"):
+                lines.append(str(s["summary"]))
+                lines.append("")
+            for b in s.get("bullets") or []:
+                lines.append(f"- {b}")
+            if s.get("bullets"):
+                lines.append("")
+            for ex in s.get("examples") or []:
+                lines.append(f"> {ex}")
+            if s.get("examples"):
+                lines.append("")
+            for formula in s.get("formulas") or []:
+                lines.append(f"$$")
+                lines.append(str(formula))
+                lines.append("$$")
+            if s.get("formulas"):
+                lines.append("")
+            for cb in s.get("code_blocks") or []:
+                if not isinstance(cb, dict):
+                    continue
+                lines.append(f"```{cb.get('language', '')}")
+                lines.append(str(cb.get("code", "")))
+                lines.append("```")
+                lines.append("")
+            for img in s.get("images") or []:
+                if not isinstance(img, dict):
+                    continue
+                lines.append(_export_image_markdown(img, subject))
+            if s.get("images"):
+                lines.append("")
+
+    body = "\n".join(lines).rstrip() + "\n"
+    download_name = f"{subject}_notes.md"
+    return app.response_class(
+        body,
+        mimetype="text/markdown",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{_url_quote(download_name)}"},
+    )
+
+
+def _export_image_markdown(img: dict, subject: str) -> str:
+    """One image → a markdown line. Raw data.json paths like "output/images/xxx.png"
+    are re-rooted to the server's /api/images URL (with subject qualification)
+    so the exported file's image links are live while the server runs; the
+    description is kept as alt text (falls back to the raw path when absent)."""
+    desc = img.get("description", "")
+    path = str(img.get("path", ""))
+    if not path:
+        return desc
+    filename = path.replace("\\", "/").rsplit("/", 1)[-1]
+    url = f"/api/images/{_url_quote(filename)}?subject={_url_quote(subject)}"
+    return f"![{desc}]({url})"
+
+
 @app.route("/api/search")
 def serve_search():
     """GET /api/search[?subject=] → library/<subject>/output/search_index.json."""
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     index_path = _subject_output(subject) / "search_index.json"
     if not index_path.exists():
         return jsonify({"error": "search_index.json not found; search disabled"}), 404
@@ -221,7 +376,9 @@ def serve_image(filename):
     2. File missing → 404 JSON (Flask default HTML error pages are forbidden)
     3. Correct Content-Type (guessed by mimetypes, unknown types fall back to application/octet-stream)
     """
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     images_root = (_subject_output(subject) / "images").resolve()
     # Path traversal defense (prefix check after normalization; Path.resolve handles ../, absolute path injection, etc.)
     try:
@@ -250,7 +407,9 @@ def serve_image(filename):
 @app.route("/api/status")
 def serve_status():
     """GET /api/status[?subject=] → system status JSON (§7 return format + subject name)."""
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     output_dir = _subject_output(subject)
     data_path = output_dir / "data.json"
     search_path = output_dir / "search_index.json"
@@ -581,7 +740,9 @@ def start_generation():
 @app.route("/api/generate/status")
 def generate_status():
     """GET /api/generate/status → current pipeline task status (polled by the frontend)."""
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     # When the pipeline finished successfully (exit 0) → attach data_ready so the frontend can auto-refresh
     data_path = _subject_output(subject) / "data.json"
     return jsonify(
@@ -748,16 +909,20 @@ def delete_notes():
     """DELETE /api/notes?subject= → delete the subject's generated notes (output/).
 
     Removes library/<subject>/output/ entirely (data.json, search index, cache,
-    checkpoints, extracted images, logs). The input/ directory (uploaded PDF/PPTX
-    sources) is kept — regeneration picks up the same files via files_state.json.
-    The frontend reloads into the data-not-ready branch afterwards.
+    extracted images, logs — and files_state.json, so a later regeneration is a
+    FULL rerun from scratch: LLM responses are re-requested and re-billed).
+    The input/ directory (uploaded PDF/PPTX sources) is kept, so the source
+    files need no re-upload. The frontend reloads into the
+    data-not-ready branch afterwards.
 
     Safety:
     - subject validated via _valid_subject (path traversal defense)
     - a running pipeline for the same subject → 409 (refuse to delete mid-run)
     - missing output/ → still 200 (idempotent delete)
     """
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     if _pipeline_state["running"] and _pipeline_state.get("subject") == subject:
         return jsonify({"error": "pipeline is running for this subject; wait for it to finish"}), 409
     output_dir = _subject_output(subject)
@@ -770,7 +935,9 @@ def delete_notes():
 
 
 @app.route("/api/notes", methods=["OPTIONS"])
-def _notes_preflight():
+def _notes_options():
+    # Kept as its own handler only so /api/notes OPTIONS stays discoverable
+    # next to the DELETE/PATCH routes it serves; same 204 as _preflight below
     return ("", 204)
 
 
@@ -813,7 +980,9 @@ def edit_notes():
     if not isinstance(payload, dict):
         return jsonify({"error": "JSON body required"}), 400
 
-    subject = _current_subject()
+    subject, subject_err = _current_subject_strict()
+    if subject_err:
+        return jsonify({"error": subject_err, "subject": subject}), 400
     if _pipeline_state["running"] and _pipeline_state.get("subject") == subject:
         return jsonify({"error": "pipeline is running for this subject; wait for it to finish"}), 409
 
@@ -869,6 +1038,12 @@ def edit_notes():
         return jsonify({"error": f"validation failed: {e}"}), 400
 
     # ── Commit: write data.json atomically + rebuild the search index ──
+    # Capture the PRE-edit heading before the update: _record_user_edit uses it
+    # as the overlay anchor, and the anchor must match the heading a
+    # regeneration would produce (the pre-edit one). Section 3's drifted-index
+    # fallback also matches on this value — a post-edit anchor would never
+    # line up after the user renames a heading, dropping the edit on regen.
+    pre_edit_heading = section.get("raw_heading", "")
     section.update(changes)
     from merger import build_search_index_from_data
 
@@ -880,7 +1055,10 @@ def edit_notes():
         # (regeneration rebuilds data.json from scratch; without the overlay
         # every manual edit would be silently lost). See apply_user_edits().
         try:
-            _record_user_edit(subject, raw_index, section, changes)
+            _record_user_edit(
+                subject, raw_index, section, changes,
+                pre_edit_heading=pre_edit_heading,
+            )
         except OSError as e:
             # Overlay failure is non-fatal: data.json is already saved; the
             # edit just won't survive a regeneration
@@ -903,18 +1081,28 @@ def _edits_path(subject: str) -> Path:
     return _subject_output(subject) / "edits.json"
 
 
-def _record_user_edit(subject: str, section_index: int, section: dict, changes: dict) -> None:
+def _record_user_edit(
+    subject: str, section_index: int, section: dict, changes: dict,
+    pre_edit_heading: str = "",
+) -> None:
     """Append/update one section's edits in the overlay file (edits.json).
 
     Layout: {"version": 1, "edits": {"<section_index>": {
-        "raw_heading": <heading BEFORE the edit>,   ← matching anchor
-        "fields": {field: value, ...}               ← the edited values
+        "anchor_heading": <heading BEFORE the edit>, ← matching anchor
+        "fields": {field: value, ...}                ← the edited values
     }}}
 
     The pre-edit raw_heading is stored as an anchor: after a regeneration the
     section_index may drift (new sections inserted), so apply_user_edits()
     falls back to matching by heading when the index no longer lines up.
+    The caller must capture the heading BEFORE applying changes (the
+    post-edit heading is what the edited section has, not what regeneration
+    produces; passing the updated section's heading here would break anchor
+    matching after a heading rename).
     """
+    if not pre_edit_heading:
+        # Defensive fallback (old callers): read from the section as-is.
+        pre_edit_heading = section.get("raw_heading", "")
     path = _edits_path(subject)
     overlay = {"version": 1, "edits": {}}
     if path.exists():
@@ -929,9 +1117,11 @@ def _record_user_edit(subject: str, section_index: int, section: dict, changes: 
     entry = overlay["edits"].get(key)
     if not isinstance(entry, dict):
         entry = {"fields": {}}
-        # Anchor: the heading as it was before this first edit (post-edit
-        # headings are what regeneration would have produced anyway)
-        entry["anchor_heading"] = section.get("raw_heading", "")
+        # Anchor: the heading as it was before this first edit — the heading a
+        # regeneration reproduces, so drifted-index fallback can find the
+        # section again. Subsequent edits keep the first anchor unchanged
+        # (the original pre-edit heading stays the stable reference).
+        entry["anchor_heading"] = pre_edit_heading
         overlay["edits"][key] = entry
     entry["fields"].update(changes)
     _write_json_atomic(path, overlay)
@@ -1034,6 +1224,17 @@ def apply_user_edits(output_dir: Path, data: dict, logger=None) -> dict:
         edits.pop(old_key, None)
         entry["fields"] = allowed
         edits[new_key] = entry
+
+    # Persist re-keyed (or entry-pruned) overlays: without this the drift
+    # correction lived only in memory, so every regeneration re-ran the
+    # heading fallback instead of the direct index match. Write failures are
+    # non-fatal (the in-memory application above already succeeded).
+    if rekeys and overlay is not None:
+        try:
+            _write_json_atomic(edits_path, overlay)
+        except OSError as e:
+            if logger:
+                logger.warning(f"edits.json re-key write failed ({e}); kept in memory only")
 
     if logger and (applied or dropped):
         logger.info(f"user edits re-applied: {applied} applied, {dropped} dropped")
@@ -1151,12 +1352,39 @@ _PY_PLOT_HOOK = (
 
 # Plot hook: R — redirect the base graphics device to a PNG file. Rscript has
 # no display; plot() would raise "cannot open device" on some builds or draw
-# into a null device on others. png(...) + dev.control('enable') lets the
-# user code plot normally; at exit the device closes and flushes the file.
+# into a null device on others. options(device=) accepts a FUNCTION, so both
+# R's auto-open path (plot() with no device open, including after dev.off())
+# and explicit dev.new() call our numbered png opener. No device is pre-opened:
+# if the user's code never plots, no __plot_*.png file is created at all (a
+# pre-opened device would flush a blank white image for comment-only triggers).
+# Verified live: auto-open after dev.off() goes through options(device=...)
+# (the binding-level dev.new wrap missed it and wrote Rplot001.png instead);
+# the function form unifies every path. A dev.off() shim additionally makes
+# "dev.off() before any plot" a no-op instead of a script-halting error.
+# Consecutive high-level plots on the SAME device overwrite each other —
+# standard R semantics, not a capture bug.
 _R_PLOT_HOOK = (
-    "options(device = 'png', device.name = 'png')\n"
-    "png('__plot_1__.png', width = 900, height = 600, res = 110)\n"
-    "dev.control('enable')\n"
+    ".sandbox_plot_n <- 0\n"
+    ".sandbox_next_plot <- function(...) {\n"
+    "  .sandbox_plot_n <<- .sandbox_plot_n + 1\n"
+    "  png(sprintf('__plot_%d__.png', .sandbox_plot_n), width = 900, height = 600, res = 110)\n"
+    "  dev.control('enable')\n"
+    "  invisible(NULL)\n"
+    "}\n"
+    "options(device = .sandbox_next_plot)\n"
+    "# A dev.off() on the null device (the classic 'clean slate' prelude)\n"
+    "# errors in base R and halts the whole script — the plots after it would\n"
+    "# never run. Shadow it with a null-device-tolerant shim (the real one is\n"
+    "# resolved from grDevices via getFromNamespace so the shim cannot recurse\n"
+    "# into itself).\n"
+    ".sandbox_real_dev_off <- utils::getFromNamespace('dev.off', 'grDevices')\n"
+    "dev.off <- function(...) {\n"
+    "  if (identical(as.integer(dev.cur()), 1L) && length(dev.list()) == 0) {\n"
+    "    invisible(NULL)\n"
+    "  } else {\n"
+    "    .sandbox_real_dev_off(...)\n"
+    "  }\n"
+    "}\n"
 )
 
 
@@ -1177,9 +1405,41 @@ def _prepend_plot_hook(lang_key: str, code: str) -> str:
         # Only hook when the code calls a plotting function
         plot_calls = ("plot(", "barplot(", "hist(", "curve(", "ggplot(", "boxplot(", "image(")
         if any(pc in code for pc in plot_calls):
-            return _R_PLOT_HOOK + "\n" + code
+            hooked = _R_PLOT_HOOK + "\n" + code
+            # Consecutive-plot hint: count distinct top-level plotting calls in
+            # the ORIGINAL user code. ≥2 without a dev.new() between them means
+            # all but the last overwrite each other on the same device (R
+            # semantics); students misread that as "my first plot failed".
+            # Attach a notice the frontend renders under the output.
+            if _R_COUNT_PLOTS(code) >= 2 and "dev.new" not in code:
+                hooked += (
+                    "\nmessage('NOTE: %d plot() calls share one graphics device in R —"
+                    " only the LAST drawing is kept. Insert dev.new() between plots"
+                    " to keep every figure.')\n" % _R_COUNT_PLOTS(code)
+                )
+            return hooked
         return code
     return code
+
+
+def _R_COUNT_PLOTS(code: str) -> int:
+    """Count distinct top-level plotting calls in R code (for the overwrite hint).
+
+    Matches the same function names as _prepend_plot_hook's plot_calls tuple,
+    at the start of a line (top-level or inside a block), so a loop body with
+    one plot() still counts once — the hint is about SEPARATE consecutive
+    plot statements, not iteration.
+    """
+    import re
+
+    n = 0
+    for line in code.splitlines():
+        stripped = line.strip()
+        for fn in ("plot", "barplot", "hist", "curve", "boxplot", "image", "ggplot"):
+            if re.match(r"^(?:[A-Za-z.][A-Za-z0-9._]*\$)?" + fn + r"\s*\(", stripped):
+                n += 1
+                break
+    return n
 
 
 # Sandbox image collection limits

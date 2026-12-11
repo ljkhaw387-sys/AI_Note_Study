@@ -338,3 +338,33 @@ def test_search_index_values_zero_based_sorted():
     # value 列表无重复
     for token, values in index.items():
         assert values == sorted(set(values)), f"token {token!r} 的 value 未排序或含重复"
+
+
+# ---------- 用例 8：code block 保真标记（unverified）贯通到 data.json ----------
+
+def test_code_fidelity_flag_survives_merge():
+    """verbatim 命中 → unverified=False；LLM 改写/幻觉 → unverified=True
+    且该标记必须通过 DataSchema 校验存活到最终 data.json（此前 extra
+    字段被 pydantic 静默丢弃，前端永远看不到警示，第5轮审计发现）。"""
+    verbatim_code = "x <- c(1, 2, 3)"
+    hallucinated_code = "x <- c(999, 888, 777)"
+    results = [
+        _chunk_result(1, [
+            _section(
+                "Mixed Fidelity",
+                code_blocks=[
+                    {"language": "r", "code": verbatim_code},
+                    {"language": "r", "code": hallucinated_code},
+                ],
+            ),
+        ]),
+    ]
+    # chunk 文本包含 verbatim_code，但不包含 hallucinated_code
+    chunks = [_chunk_meta(1, 1, 2)]
+    chunks[0]["text"] = f"原始内容如下：{verbatim_code}\n后续文本。"
+    data = merge_chunk_results(results, chunks, "标题", "input/source.pdf")
+
+    blocks = data["sections"][0]["code_blocks"]
+    assert len(blocks) == 2
+    assert blocks[0]["unverified"] is False   # 逐字命中：不标记
+    assert blocks[1]["unverified"] is True    # 非原文子串：保真标记存活

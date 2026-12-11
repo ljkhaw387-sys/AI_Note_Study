@@ -73,10 +73,16 @@ class CodeBlockItem(BaseModel):
     language: programming language identifier (e.g. "python"), used by the
     frontend Prism.js renderer
     code: the verbatim code text (plain text, no escaping applied)
+    unverified: fidelity flag set by merger.py's _verify_code_blocks — True
+    when the code is NOT a whitespace-normalized substring of the source
+    chunk (the LLM may have rewritten or hallucinated it). The frontend
+    shows a "⚠ 未核对 / Unverified" badge on flagged blocks. Defaults to
+    False so plain (un-flagged) dicts validate without the field.
     """
 
     language: str
     code: str
+    unverified: bool = False
 
 
 class BaseSectionFields(BaseModel):

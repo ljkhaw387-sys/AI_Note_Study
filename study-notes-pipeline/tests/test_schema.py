@@ -169,3 +169,32 @@ def test_normalize_text_basic():
     """normalize_text 基本行为：lowercase、合并空白、去标点。"""
     assert normalize_text(" TCP Overview ") == "tcp overview"
     assert normalize_text("Hello,   World!") == "hello world"
+
+
+# ---------- 用例 9：CodeBlockItem.unverified 默认值 ----------
+
+def test_code_block_unverified_defaults_false():
+    """code_blocks 无 unverified 字段 → 校验通过且默认 False（向后兼容旧
+    data.json，此前该 extra 字段被 pydantic 静默丢弃）；显式 True 保留。
+    pydantic smart 模式会把 "yes"/"true" 等布尔风格字符串强制转换为
+    True，故此处断言强制转换语义而非拒绝。"""
+    section = _make_section(
+        0,
+        code_blocks=[{"language": "python", "code": "print(1)"}],
+    )
+    parsed = DataSchema.model_validate(_make_data([section]))
+    assert parsed.sections[0].code_blocks[0].unverified is False
+
+    section_flagged = _make_section(
+        0,
+        code_blocks=[{"language": "python", "code": "print(1)", "unverified": True}],
+    )
+    parsed = DataSchema.model_validate(_make_data([section_flagged]))
+    assert parsed.sections[0].code_blocks[0].unverified is True
+
+    section_coerced = _make_section(
+        0,
+        code_blocks=[{"language": "python", "code": "print(1)", "unverified": "yes"}],
+    )
+    parsed = DataSchema.model_validate(_make_data([section_coerced]))
+    assert parsed.sections[0].code_blocks[0].unverified is True  # smart 强制转换
